@@ -1,0 +1,24 @@
+{
+  "name": "opencode-antigravity-acp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode google/* provider for Google's official Antigravity ACP server",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "probe": "tsx src/probe.ts"
+  },
+  "dependencies": {
+    "@ai-sdk/provider": "^3.0.8",
+    "@opencode/plugin": "2.4.2"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0"
+  }
+}

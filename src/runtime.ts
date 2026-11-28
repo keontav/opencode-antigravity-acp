@@ -1,0 +1,748 @@
+import { randomUUID } from "node:crypto"
+import type { Plugin } from "@opencode/plugin"
+
+type Context = Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0]
+import type {
+  LanguageModelV3,
+  LanguageModelV3CallOptions,
+  LanguageModelV3GenerateResult,
+  LanguageModelV3StreamPart,
+  LanguageModelV3Usage,
+} from "@ai-sdk/provider"
+import { AcpClient, type AcpMcpServer, type AcpPermissionOutcome, type AcpPermissionRequest, type AcpPromptResult, type AcpSessionUpdate, type AcpUsage } from "./acp"
+import { buildModelCatalog, FALLBACK_MODELS, resolveAcpModelTarget, type AcpDiscoveredModel } from "./models"
+import { OpenCodeMcpBridge, type OpenCodeToolSpec, type SkillInfo } from "./mcp"
+import { buildSystemAppend, conversationHandoff, latestUserContent } from "./prompt"
+
+export interface RuntimeConfig {
+  bridgeSkills: boolean
+  bridgeTools: boolean
+  autoApprove: boolean
+  extraSystemPrompt?: string
+  configuredMcpServers: AcpMcpServer[]
+  debug?: boolean
+}
+
+interface CapturedContext {
+  system: Array<{ type: "text"; text: string }>
+  tools: OpenCodeToolSpec[]
+  agent?: string
+}
+
+interface SessionState {
+  key: string
+  openCodeSessionId: string
+  acpSessionId: string
+  modelId?: string
+  ephemeral: boolean
+  turns: number
+}
+
+interface StreamControl {
+  cancelled: boolean
+  closed: boolean
+  cancel?: () => void
+}
+
+interface AcpToolStreamState {
+  name: string
+  emitted: boolean
+  completed: boolean
+  input?: unknown
+  output?: unknown
+}
+
+type StreamEmit = (part: LanguageModelV3StreamPart) => void
+
+function safeJson(value: unknown): string {
+  if (typeof value === "string") return value
+  try {
+    return JSON.stringify(value) ?? ""
+  } catch {
+    return String(value)
+  }
+}
+
+function compactToolOutput(value: unknown): string {
+  const text = safeJson(value)
+  return text.length > 20_000 ? `${text.slice(0, 20_000)}\n[output truncated]` : text
+}
+
+function toolInputJson(value: unknown): string {
+  if (typeof value === "string") {
+    try {
+      JSON.parse(value)
+      return value
+    } catch {
+      return JSON.stringify(value)
+    }
+  }
+  return safeJson(value)
+}
+
+function hasToolInput(value: unknown): boolean {
+  if (value === undefined || value === null || value === "") return false
+  if (typeof value === "object" && !Array.isArray(value)) return Object.keys(value as Record<string, unknown>).length > 0
+  return true
+}
+
+function updateOutput(update: AcpSessionUpdate): unknown {
+  if (update.rawOutput !== undefined) return update.rawOutput
+  if (Array.isArray(update.content)) {
+    const text = update.content.map((part: any) => {
+      if (typeof part === "string") return part
+      if (part?.type === "text" && typeof part.text === "string") return part.text
+      return safeJson(part)
+    }).filter(Boolean).join("\n")
+    if (text) return text
+  }
+  return update.title || ""
+}
+
+function sanitizeToolName(name: string): string {
+  return name.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80) || "tool"
+}
+
+function permissionAction(tool: AcpPermissionRequest["toolCall"]): string {
+  const kind = String(tool?.kind || tool?.name || "acp").toLowerCase()
+  if (/(execute|command|shell|terminal)/.test(kind)) return "shell"
+  if (/(edit|write|delete|move|create|patch)/.test(kind)) return "write"
+  if (/(read|view|search|grep|glob)/.test(kind)) return "read"
+  return kind || "acp"
+}
+
+function permissionResources(tool: AcpPermissionRequest["toolCall"]): string[] {
+  const resources: string[] = []
+  const visit = (value: unknown, depth: number) => {
+    if (depth > 4 || value === null || value === undefined) return
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item, depth + 1)
+      return
+    }
+    if (typeof value !== "object") return
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (["command", "path", "filePath", "file_path", "url", "query"].includes(key)) {
+        if (typeof item === "string") resources.push(item)
+        else visit(item, depth + 1)
+      } else if (typeof item === "object") {
+        visit(item, depth + 1)
+      }
+    }
+  }
+  visit(tool?.rawInput || {}, 0)
+  for (const location of tool?.locations || []) {
+    if (location.path) resources.push(location.path)
+  }
+  return resources.length ? resources : [tool?.title || tool?.name || tool?.kind || "ACP tool"]
+}
+
+function convertUsage(usage?: AcpUsage, update?: { used?: number; size?: number }): LanguageModelV3Usage {
+  const input = Number(usage?.inputTokens || 0)
+  const output = Number(usage?.outputTokens || 0)
+  const reasoning = Number(usage?.thoughtTokens || 0)
+  const cacheRead = Number(usage?.cachedReadTokens || 0)
+  const cacheWrite = Number(usage?.cachedWriteTokens || 0)
+  return {
+    inputTokens: {
+      total: input || undefined,
+      noCache: input ? Math.max(0, input - cacheRead - cacheWrite) : undefined,
+      cacheRead: cacheRead || undefined,
+      cacheWrite: cacheWrite || undefined,
+    },
+    outputTokens: {
+      total: output || undefined,
+      text: output ? Math.max(0, output - reasoning) : undefined,
+      reasoning: reasoning || undefined,
+    },
+    raw: {
+      ...(usage || {}),
+      ...(update || {}),
+    },
+  }
+}
+
+function finishReason(raw?: string): LanguageModelV3GenerateResult["finishReason"] {
+  const value = (raw || "").toLowerCase()
+  if (value.includes("max") || value.includes("length")) return { unified: "length", raw }
+  if (value.includes("cancel") || value.includes("abort")) return { unified: "stop", raw }
+  if (value.includes("filter") || value.includes("safety")) return { unified: "content-filter", raw }
+  if (value.includes("refusal")) return { unified: "stop", raw }
+  if (value.includes("error")) return { unified: "error", raw }
+  return { unified: "stop", raw }
+}
+
+export class AntigravityRuntime {
+  private readonly ctx: Context
+  private readonly client: AcpClient
+  private readonly bridge: OpenCodeMcpBridge
+  private readonly config: RuntimeConfig
+  private readonly contexts = new Map<string, CapturedContext>()
+  private readonly sessions = new Map<string, SessionState>()
+  private readonly queues = new Map<string, Promise<void>>()
+  private readonly activeStreams = new Set<StreamControl>()
+  private modelCatalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS
+
+  constructor(ctx: Context, client: AcpClient, config: RuntimeConfig) {
+    this.ctx = ctx
+    this.client = client
+    this.config = config
+    this.bridge = new OpenCodeMcpBridge({
+      getSkills: () => this.skills(),
+      getTools: (sessionId) => this.toolSpecs(sessionId),
+      executeTool: (sessionId, name, input, signal) => this.executeTool(sessionId, name, input, signal),
+      skills: config.bridgeSkills,
+      tools: config.bridgeTools,
+      debug: false,
+    })
+  }
+
+  private log(message: string, data?: unknown): void {
+    if (!this.config.debug) return
+    if (data === undefined) console.error(`[google-acp] ${message}`)
+    else console.error(`[google-acp] ${message}`, data)
+  }
+
+  async start(): Promise<void> {
+    if (this.config.bridgeSkills || this.config.bridgeTools) await this.bridge.start()
+  }
+
+  captureContext(sessionId: string, input: { system: Array<{ type: "text"; text: string }>; tools: Record<string, { description: string; input: unknown }>; agent?: string }): void {
+    this.contexts.set(sessionId, {
+      system: input.system.map((part) => ({ type: "text" as const, text: part.text })),
+      tools: Object.entries(input.tools).map(([name, tool]) => ({ id: name, name, description: tool.description, input: tool.input })),
+      agent: input.agent,
+    })
+  }
+
+  model(modelId: string): LanguageModelV3 {
+    return new AntigravityLanguageModel(this, modelId)
+  }
+
+  async discoverModels(): Promise<AcpDiscoveredModel[]> {
+    const session = await this.client.newSession({ cwd: this.ctx.location.directory, mcpServers: [] })
+    try {
+      const catalog = buildModelCatalog(session)
+      this.modelCatalog = catalog
+      return catalog
+    } finally {
+      await this.client.closeSession(session.sessionId)
+    }
+  }
+
+  async handlePermission(request: AcpPermissionRequest): Promise<AcpPermissionOutcome> {
+    const options = request.options || []
+    const allow = options.find((option) => option.kind === "allow_once" || option.optionId === "allow_once")
+      || options.find((option) => option.kind === "allow" || option.optionId === "allow")
+    const deny = options.find((option) => option.kind === "reject_once" || option.optionId === "reject_once")
+      || options.find((option) => option.kind === "deny" || option.optionId === "deny")
+
+    const tool = request.toolCall
+    const meta = tool?._meta?.mcp as { server?: string; tool?: string } | undefined
+    const ownMcp = meta?.server === "opencode-acp" || meta?.tool === "skill" || meta?.tool === "skills_list" || String(tool?.name || "").startsWith("oc_")
+    if (ownMcp || this.config.autoApprove) {
+      return allow ? { outcome: "selected", optionId: allow.optionId } : { outcome: "cancelled" }
+    }
+
+    const state = [...this.sessions.values()].find((item) => item.acpSessionId === request.sessionId)
+    const context = state ? this.contexts.get(state.openCodeSessionId) : undefined
+    if (!state || !context) return { outcome: "cancelled" }
+
+    const callId = tool?.toolCallId || `call_acp_${randomUUID()}`
+    try {
+      await this.ctx.permission.assert({
+        sessionID: state.openCodeSessionId as any,
+        agent: (context.agent || "build") as any,
+        action: permissionAction(tool),
+        resources: permissionResources(tool),
+        metadata: { provider: "google", toolCall: tool },
+        source: { type: "tool", messageID: `msg_acp_${callId}`, id: callId },
+      })
+      return allow ? { outcome: "selected", optionId: allow.optionId } : { outcome: "cancelled" }
+    } catch {
+      return deny ? { outcome: "selected", optionId: deny.optionId } : { outcome: "cancelled" }
+    }
+  }
+
+  async forgetSession(sessionId: string): Promise<void> {
+    const states = [...this.sessions.values()].filter((state) => state.openCodeSessionId === sessionId)
+    for (const state of states) this.sessions.delete(state.key)
+    this.contexts.delete(sessionId)
+    await Promise.allSettled(states.map((state) => this.client.closeSession(state.acpSessionId)))
+  }
+
+  async dispose(): Promise<void> {
+    for (const control of this.activeStreams) {
+      control.cancelled = true
+      control.cancel?.()
+    }
+    const pending = [...this.queues.values()]
+    if (pending.length) {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, 2_000) }),
+      ])
+      if (timer) clearTimeout(timer)
+    }
+    await Promise.allSettled([...this.sessions.values()].map((state) => this.client.closeSession(state.acpSessionId)))
+    this.sessions.clear()
+    this.contexts.clear()
+    this.activeStreams.clear()
+    await this.bridge.stop()
+  }
+
+  private async skills(): Promise<SkillInfo[]> {
+    try {
+      const result = await this.ctx.skill.list()
+      return result.data.map((skill) => ({
+        id: skill.id,
+        name: skill.name,
+        description: skill.description,
+        path: skill.path,
+        content: skill.content,
+      }))
+    } catch {
+      return []
+    }
+  }
+
+  private async toolSpecs(sessionId: string): Promise<OpenCodeToolSpec[]> {
+    const captured = this.contexts.get(sessionId)?.tools || []
+    const byId = new Map(captured.map((tool) => [tool.id, tool]))
+    try {
+      const result = await this.ctx.tool.list()
+      for (const tool of result) {
+        if (byId.has(tool.id)) continue
+        const input = tool.input && typeof tool.input === "object" && ("type" in tool.input || "$schema" in tool.input)
+          ? tool.input as Record<string, unknown>
+          : { type: "object", additionalProperties: true }
+        byId.set(tool.id, { id: tool.id, name: tool.id, description: tool.description, input })
+      }
+    } catch {
+      // Captured session-context tools are still usable when the global list is unavailable.
+    }
+    return [...byId.values()]
+  }
+
+  private mcpServers(sessionId: string): AcpMcpServer[] {
+    const servers: AcpMcpServer[] = this.config.configuredMcpServers.filter((server) => server.name !== "opencode-acp")
+    if (this.config.bridgeSkills || this.config.bridgeTools) {
+      servers.unshift({
+        type: "http",
+        name: "opencode-acp",
+        url: this.bridge.urlForSession(sessionId),
+        headers: this.bridge.authHeaders(),
+      })
+    }
+    return servers
+  }
+
+  private async ensureSession(input: {
+    sessionId: string
+    kind: string
+    modelId: string
+    prompt: LanguageModelV3CallOptions["prompt"]
+  }): Promise<{ state: SessionState; fresh: boolean; handoff: string }> {
+    if (this.client.isClosed) {
+      this.sessions.clear()
+      await this.client.start()
+    }
+    this.log("Ensuring ACP session", { sessionId: input.sessionId, kind: input.kind, modelId: input.modelId })
+    const primary = input.kind === "primary"
+    const key = primary ? input.sessionId : `${input.sessionId}:${input.kind}:${Date.now()}:${Math.random().toString(36).slice(2)}`
+    let state = primary ? this.sessions.get(key) : undefined
+    if (state && !this.client.isClosed) {
+      if (state.modelId !== input.modelId) {
+        await this.applyModel(state.acpSessionId, input.modelId)
+        state.modelId = input.modelId
+      }
+      state.turns++
+      return { state, fresh: false, handoff: "" }
+    }
+
+    const context = this.contexts.get(input.sessionId)
+    const system = context?.system || input.prompt.filter((message) => message.role === "system").map((message) => ({ type: "text" as const, text: message.content }))
+    const skills = this.config.bridgeSkills ? await this.skills() : []
+    const tools = this.config.bridgeTools ? await this.toolSpecs(input.sessionId) : []
+    const append = buildSystemAppend({
+      system,
+      skills,
+      tools,
+      bridgeSkills: this.config.bridgeSkills,
+      bridgeTools: this.config.bridgeTools,
+      extra: this.config.extraSystemPrompt,
+    })
+    this.log("Creating ACP session", { mcpServers: this.mcpServers(input.sessionId).map((server) => server.name) })
+    const created = await this.client.newSession({
+      cwd: this.ctx.location.directory,
+      mcpServers: this.mcpServers(input.sessionId),
+      systemPromptAppend: append,
+    })
+    this.log("ACP session created", { acpSessionId: created.sessionId })
+    state = {
+      key,
+      openCodeSessionId: input.sessionId,
+      acpSessionId: created.sessionId,
+      modelId: input.modelId,
+      ephemeral: !primary,
+      turns: 1,
+    }
+    await this.applyModel(state.acpSessionId, input.modelId)
+    this.sessions.set(key, state)
+    return { state, fresh: true, handoff: conversationHandoff(input.prompt) }
+  }
+
+  private async applyModel(sessionId: string, modelId: string): Promise<void> {
+    try {
+      await this.client.setModel(sessionId, modelId)
+      return
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (!/unsupported|unknown method|method not found|-32601/i.test(message)) throw error
+    }
+    const match = /^(.*)-(low|medium|high|xhigh)$/.exec(modelId)
+    if (!match) {
+      await this.client.setConfigOption(sessionId, "model", modelId)
+      return
+    }
+    await this.client.setConfigOption(sessionId, "model", match[1])
+    await this.client.setConfigOption(sessionId, "thinking_level", match[2] === "xhigh" ? "high" : match[2])
+  }
+
+  private async withSessionLock<T>(sessionId: string, operation: () => Promise<T>): Promise<T> {
+    const previous = this.queues.get(sessionId) || Promise.resolve()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const tail = previous.catch(() => undefined).then(() => gate)
+    this.queues.set(sessionId, tail)
+    await previous.catch(() => undefined)
+    try {
+      return await operation()
+    } finally {
+      release()
+      if (this.queues.get(sessionId) === tail) this.queues.delete(sessionId)
+    }
+  }
+
+  async stream(modelId: string, options: LanguageModelV3CallOptions) {
+    const headers = options.headers || {}
+    const sessionId = String(headers["x-opencode-session-id"] || `standalone-${Date.now()}`)
+    const kind = String(headers["x-opencode-request-kind"] || "primary")
+    const variant = String(headers["x-opencode-model-variant"] || "").trim() || undefined
+    const target = resolveAcpModelTarget(this.modelCatalog, modelId, variant)
+    this.log("Resolved model target", { modelId, variant, acpModelId: target.acpModelId })
+    const control: StreamControl = { cancelled: false, closed: false }
+    this.activeStreams.add(control)
+    const turnAbort = new AbortController()
+    const forwardAbort = () => turnAbort.abort(options.abortSignal?.reason || new Error("Aborted"))
+    if (options.abortSignal?.aborted) forwardAbort()
+    else options.abortSignal?.addEventListener("abort", forwardAbort, { once: true })
+    const self = this
+
+    return {
+      stream: new ReadableStream<LanguageModelV3StreamPart>({
+        start(controller) {
+          const emit: StreamEmit = (part) => {
+            if (control.closed || control.cancelled) return
+            try {
+              controller.enqueue(part)
+            } catch (error) {
+              self.log("Stream enqueue failed", error)
+              control.closed = true
+            }
+          }
+          const close = () => {
+            if (control.closed) return
+            self.log("Closing model stream")
+            control.closed = true
+            try {
+              controller.close()
+            } catch {
+              // The consumer may already have cancelled the stream.
+            }
+          }
+          emit({ type: "stream-start", warnings: [] })
+          void self.withSessionLock(sessionId, () => self.runStream(emit, close, target.acpModelId, options, sessionId, kind, turnAbort.signal, control)).catch((error) => {
+            if (control.closed || control.cancelled) return
+            emit({ type: "error", error: error instanceof Error ? error : new Error(String(error)) })
+            emit({ type: "finish", finishReason: { unified: "error", raw: String(error) }, usage: convertUsage() })
+            close()
+          })
+        },
+        cancel() {
+          self.log("Model stream cancelled by consumer")
+          control.cancelled = true
+          control.closed = true
+          turnAbort.abort(new Error("Cancelled"))
+          control.cancel?.()
+        },
+      }),
+    }
+  }
+
+  private async runStream(
+    emit: StreamEmit,
+    close: () => void,
+    modelId: string,
+    options: LanguageModelV3CallOptions,
+    sessionId: string,
+    kind: string,
+    signal: AbortSignal,
+    control: StreamControl,
+  ): Promise<void> {
+    let state: SessionState | undefined
+    let unsubscribe: (() => void) | undefined
+    let textId: string | undefined
+    let reasoningId: string | undefined
+    let counter = 0
+    let usageUpdate: { used?: number; size?: number } | undefined
+    let cancelSent = false
+    const tools = new Map<string, AcpToolStreamState>()
+
+    const closeText = () => {
+      if (textId) emit({ type: "text-end", id: textId })
+      textId = undefined
+    }
+    const closeReasoning = () => {
+      if (reasoningId) emit({ type: "reasoning-end", id: reasoningId })
+      reasoningId = undefined
+    }
+    const cancel = () => {
+      if (cancelSent) return
+      cancelSent = true
+      if (state) this.client.cancel(state.acpSessionId)
+    }
+    const finishTools = () => {
+      for (const [callId, tool] of tools) {
+        if (!tool.emitted || tool.completed) continue
+        tool.completed = true
+        emit({
+          type: "tool-result",
+          toolCallId: callId,
+          toolName: tool.name,
+          result: { text: signal.aborted ? "Tool call cancelled." : "Tool call ended before completion." },
+          isError: !signal.aborted,
+          dynamic: true,
+        })
+      }
+    }
+    control.cancel = cancel
+    signal.addEventListener("abort", cancel, { once: true })
+
+    try {
+      if (signal.aborted) throw signal.reason || new Error("Aborted")
+      const prepared = await this.ensureSession({ sessionId, kind, modelId, prompt: options.prompt })
+      state = prepared.state
+      unsubscribe = this.client.subscribe(state.acpSessionId, (update) => this.handleUpdate(update, emit, tools, {
+        closeText,
+        closeReasoning,
+        startText: () => {
+          closeReasoning()
+          if (!textId) {
+            textId = `text_${++counter}`
+            emit({ type: "text-start", id: textId })
+          }
+          return textId
+        },
+        startReasoning: () => {
+          closeText()
+          if (!reasoningId) {
+            reasoningId = `reasoning_${++counter}`
+            emit({ type: "reasoning-start", id: reasoningId })
+          }
+          return reasoningId
+        },
+        setUsage: (value) => { usageUpdate = value },
+      }))
+
+      const latest = latestUserContent(options.prompt)
+      const blocks: unknown[] = []
+      if (prepared.fresh && prepared.handoff) {
+        blocks.push({ type: "text", text: `Conversation so far:\n${prepared.handoff}` })
+      }
+      blocks.push(...latest.blocks)
+      this.log("Sending ACP prompt", { acpSessionId: state.acpSessionId, modelId, blocks: blocks.length })
+      const result = await this.client.prompt(state.acpSessionId, blocks, signal)
+      this.log("ACP prompt completed", { acpSessionId: state.acpSessionId, stopReason: result.stopReason })
+      closeText()
+      closeReasoning()
+      finishTools()
+      emit({ type: "finish", finishReason: finishReason(result.stopReason), usage: convertUsage(result.usage, usageUpdate) })
+    } catch (error) {
+      this.log("ACP turn failed", error)
+      closeText()
+      closeReasoning()
+      finishTools()
+      const aborted = signal.aborted || control.cancelled
+      if (!aborted) {
+        const normalized = error instanceof Error ? error : new Error(String(error))
+        emit({ type: "error", error: normalized })
+      }
+      emit({
+        type: "finish",
+        finishReason: aborted ? { unified: "stop", raw: "cancelled" } : { unified: "error", raw: error instanceof Error ? error.message : String(error) },
+        usage: convertUsage(undefined, usageUpdate),
+      })
+    } finally {
+      signal.removeEventListener("abort", cancel)
+      control.cancel = undefined
+      unsubscribe?.()
+      if (state?.ephemeral) {
+        await this.client.closeSession(state.acpSessionId)
+        this.sessions.delete(state.key)
+      }
+      this.activeStreams.delete(control)
+      close()
+    }
+  }
+
+  private handleUpdate(
+    update: AcpSessionUpdate,
+    emit: StreamEmit,
+    tools: Map<string, AcpToolStreamState>,
+    io: {
+      closeText: () => void
+      closeReasoning: () => void
+      startText: () => string
+      startReasoning: () => string
+      setUsage: (value: { used?: number; size?: number }) => void
+    },
+  ): void {
+    this.log("ACP update", { type: update.sessionUpdate, toolCallId: update.toolCallId, status: update.status })
+    if (update.sessionUpdate === "agent_message_chunk") {
+      const content = update.content as { type?: string; text?: string } | undefined
+      const text = content?.text
+      if (typeof text !== "string" || !text) return
+      io.closeReasoning()
+      const id = io.startText()
+      emit({ type: "text-delta", id, delta: text })
+      return
+    }
+    if (update.sessionUpdate === "agent_thought_chunk") {
+      const content = update.content as { type?: string; text?: string } | undefined
+      const text = content?.text
+      if (typeof text !== "string" || !text) return
+      io.closeText()
+      const id = io.startReasoning()
+      emit({ type: "reasoning-delta", id, delta: text })
+      return
+    }
+    if (update.sessionUpdate === "usage_update") {
+      io.setUsage({ used: update.used, size: update.size })
+      return
+    }
+    if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return
+
+    const callId = String(update.toolCallId || `acp_${Date.now()}_${Math.random().toString(36).slice(2)}`)
+    let tool = tools.get(callId)
+    if (!tool) {
+      const meta = (update as any)._meta?.mcp as { tool?: string; server?: string } | undefined
+      const original = String(update.name || update.title || update.kind || meta?.tool || "tool")
+      tool = { name: sanitizeToolName(original.startsWith("acp_") ? original : `acp_${original}`), emitted: false, completed: false }
+      tools.set(callId, tool)
+    }
+    const incomingInput = update.rawInput !== undefined ? update.rawInput : (update as any).args
+    if (incomingInput !== undefined) tool.input = incomingInput
+    if (update.rawOutput !== undefined || update.content !== undefined || update.status) tool.output = updateOutput(update)
+    const status = String(update.status || "").toLowerCase()
+    const terminal = status === "completed" || status === "failed" || status === "error"
+    if (!tool.emitted && (hasToolInput(tool.input) || terminal)) {
+      const input = toolInputJson(tool.input ?? {})
+      emit({ type: "tool-input-start", id: callId, toolName: tool.name, providerExecuted: true, dynamic: true, title: update.title })
+      emit({ type: "tool-input-delta", id: callId, delta: input })
+      emit({ type: "tool-input-end", id: callId })
+      emit({ type: "tool-call", toolCallId: callId, toolName: tool.name, input, providerExecuted: true, dynamic: true })
+      tool.emitted = true
+    }
+    if (tool.emitted && !tool.completed && terminal) {
+      tool.completed = true
+      emit({
+        type: "tool-result",
+        toolCallId: callId,
+        toolName: tool.name,
+        result: { text: compactToolOutput(tool.output ?? "") },
+        isError: status === "failed" || status === "error",
+        dynamic: true,
+      })
+    }
+  }
+
+  private async executeTool(sessionId: string, name: string, input: unknown, signal: AbortSignal) {
+    const allowed = await this.toolSpecs(sessionId)
+    if (!allowed.some((item) => item.id === name)) throw new Error(`OpenCode tool is not available to this agent: ${name}`)
+    const all = await this.ctx.tool.list()
+    const tool = all.find((item) => item.id === name)
+    if (!tool) throw new Error(`OpenCode tool not found: ${name}`)
+    const context = this.contexts.get(sessionId)
+    if (!context) throw new Error(`No OpenCode context for session ${sessionId}`)
+    const callId = `call_acp_${randomUUID()}`
+    if (!this.config.autoApprove) {
+      const resources = permissionResources({ rawInput: input })
+      await this.ctx.permission.assert({
+        sessionID: sessionId as any,
+        agent: (context.agent || "build") as any,
+        action: tool.id,
+        resources,
+        metadata: { provider: "google", input },
+        source: { type: "tool", messageID: `msg_acp_${callId}`, id: callId },
+      })
+    }
+    return tool.execute(input, {
+      sessionID: sessionId as any,
+      agent: (context.agent || "build") as any,
+      messageID: `msg_acp_${callId}` as any,
+      id: callId as any,
+      progress: async () => {},
+      signal,
+    })
+  }
+}
+
+class AntigravityLanguageModel implements LanguageModelV3 {
+  readonly specificationVersion = "v3" as const
+  readonly provider = "google"
+  readonly modelId: string
+  readonly supportedUrls: Record<string, RegExp[]> = {}
+  private readonly runtime: AntigravityRuntime
+
+  constructor(runtime: AntigravityRuntime, modelId: string) {
+    this.runtime = runtime
+    this.modelId = modelId
+  }
+
+  async doStream(options: LanguageModelV3CallOptions) {
+    return this.runtime.stream(this.modelId, options)
+  }
+
+  async doGenerate(options: LanguageModelV3CallOptions): Promise<LanguageModelV3GenerateResult> {
+    const { stream } = await this.doStream(options)
+    const reader = stream.getReader()
+    const content: LanguageModelV3GenerateResult["content"] = []
+    let finishReason: LanguageModelV3GenerateResult["finishReason"] = { unified: "stop", raw: undefined }
+    let usage: LanguageModelV3Usage = convertUsage()
+    let error: unknown
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      const part = value
+      if (part.type === "text-delta") {
+        const last = content[content.length - 1]
+        if (last?.type === "text") last.text += part.delta
+        else content.push({ type: "text", text: part.delta })
+      } else if (part.type === "reasoning-delta") {
+        const last = content[content.length - 1]
+        if (last?.type === "reasoning") last.text += part.delta
+        else content.push({ type: "reasoning", text: part.delta })
+      } else if (part.type === "tool-call") {
+        content.push({ type: "tool-call", toolCallId: part.toolCallId, toolName: part.toolName, input: part.input, providerExecuted: part.providerExecuted })
+      } else if (part.type === "tool-result") {
+        content.push({ type: "tool-result", toolCallId: part.toolCallId, toolName: part.toolName, result: part.result, isError: part.isError })
+      } else if (part.type === "finish") {
+        finishReason = part.finishReason
+        usage = part.usage
+      } else if (part.type === "error") error = part.error
+    }
+    if (error) throw error
+    return { content, finishReason, usage, warnings: [] }
+  }
+}
