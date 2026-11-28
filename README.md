@@ -45,22 +45,22 @@ Or use the object form to set options:
 
 OpenCode watches config and reloads plugins. If the plugin does not appear immediately, run `/reload` in the TUI.
 
-The provider id is `google`. Thinking levels are exposed as OpenCode model variants rather than separate models:
+The provider is displayed as **Google** in OpenCode. Its unique internal id is `google-acp`, which prevents collisions with OpenCode's native Google provider. Thinking levels are exposed as OpenCode model variants rather than separate models:
 
 ```text
-google/gemini-3.8-flash
-google/gemini-4-hydrogen
+google-acp/gemini-3.8-flash
+google-acp/gemini-4-hydrogen
 ```
 
 Select a variant with OpenCode's `provider/model#variant` syntax:
 
 ```sh
-opencode run --model 'google/gemini-3.8-flash#high' "Hello"
+opencode run --model 'google-acp/gemini-3.8-flash#high' "Hello"
 ```
 
 Available variants are discovered from the ACP server. If no variant is selected, the plugin uses the server's recommended thinking level for that model.
 
-Run `opencode models` to verify registration. If OpenCode already has a native `google` provider, the plugin preserves its non-ACP models and only owns the discovered Antigravity model IDs.
+Run `opencode models` to verify registration. The ACP-backed models use the `google-acp` provider id, while native Google models remain under the separate `google` provider id.
 
 ## Authentication and server discovery
 

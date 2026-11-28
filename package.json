@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "OpenCode google/* provider for Google's official Antigravity ACP server",
+  "description": "OpenCode Google provider for Google's official Antigravity ACP server",
   "exports": {
     ".": "./src/index.ts"
   },

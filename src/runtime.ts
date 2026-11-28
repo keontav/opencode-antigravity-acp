@@ -254,7 +254,7 @@ export class AntigravityRuntime {
         agent: (context.agent || "build") as any,
         action: permissionAction(tool),
         resources: permissionResources(tool),
-        metadata: { provider: "google", toolCall: tool },
+        metadata: { provider: "google-acp", toolCall: tool },
         source: { type: "tool", messageID: `msg_acp_${callId}`, id: callId },
       })
       return allow ? { outcome: "selected", optionId: allow.optionId } : { outcome: "cancelled" }
@@ -683,7 +683,7 @@ export class AntigravityRuntime {
         agent: (context.agent || "build") as any,
         action: tool.id,
         resources,
-        metadata: { provider: "google", input },
+        metadata: { provider: "google-acp", input },
         source: { type: "tool", messageID: `msg_acp_${callId}`, id: callId },
       })
     }

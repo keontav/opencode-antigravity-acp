@@ -4,7 +4,7 @@ import { FALLBACK_MODELS, type AcpDiscoveredModel } from "./models"
 import { AntigravityRuntime } from "./runtime"
 import { deriveTitle } from "./prompt"
 
-const PROVIDER_ID = "google" as Provider.ID
+const PROVIDER_ID = "google-acp" as Provider.ID
 const PACKAGE = `aisdk:${PROVIDER_ID}`
 
 function authMethod(value: unknown): AcpAuthMethod {
@@ -108,7 +108,7 @@ export default Plugin.define({
     const bridgeGeneration = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
     const info = {
       ...Provider.Info.empty(PROVIDER_ID),
-      name: "Google (Antigravity ACP)",
+      name: "Google",
       activation: "enabled" as const,
       package: PACKAGE,
       settings: {},
