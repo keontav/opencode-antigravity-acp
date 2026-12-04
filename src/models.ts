@@ -66,7 +66,7 @@ export function buildModelCatalog(session?: AcpSessionResult): AcpDiscoveredMode
   const available = availableModels(session)
   const availableIds = new Set(available.map((model) => model.id))
   const modelOptions = session.configOptions?.find((option) => option.id === "model")?.options || []
-  const thinkingOptions = session.configOptions?.find((option) => option.id === "thinking_level")?.options || []
+  const thinkingOptions = session.configOptions?.find((option) => option.id === "thought_level" || option.id === "thinking_level")?.options || []
   if (!available.length && !modelOptions.length) return [...FALLBACK_MODELS]
 
   const catalog: AcpDiscoveredModel[] = []

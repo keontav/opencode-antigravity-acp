@@ -23,7 +23,7 @@ const session = {
         { value: "gemini-3.8-flash", name: "Gemini 3.8 Flash" },
       ],
     },
-    { id: "thinking_level", options: [{ value: "low" }, { value: "medium" }, { value: "high" }] },
+    { id: "thought_level", options: [{ value: "low" }, { value: "medium" }, { value: "high" }] },
   ],
 }
 

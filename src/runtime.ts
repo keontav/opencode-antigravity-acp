@@ -34,6 +34,9 @@ interface SessionState {
   openCodeSessionId: string
   acpSessionId: string
   modelId?: string
+  canSetModel: boolean
+  modelConfigId?: string
+  thoughtConfigId?: string
   ephemeral: boolean
   turns: number
 }
@@ -78,6 +81,11 @@ function toolInputJson(value: unknown): string {
     }
   }
   return safeJson(value)
+}
+
+function splitModelVariant(modelId: string): { base: string; thoughtLevel?: string } {
+  const match = /^(.*)-(low|medium|high|xhigh)$/.exec(modelId)
+  return match ? { base: match[1], thoughtLevel: match[2] } : { base: modelId }
 }
 
 function hasToolInput(value: unknown): boolean {
@@ -352,8 +360,8 @@ export class AntigravityRuntime {
     const key = primary ? input.sessionId : `${input.sessionId}:${input.kind}:${Date.now()}:${Math.random().toString(36).slice(2)}`
     let state = primary ? this.sessions.get(key) : undefined
     if (state && !this.client.isClosed) {
-      if (state.modelId !== input.modelId) {
-        await this.applyModel(state.acpSessionId, input.modelId)
+      if (state.canSetModel && state.modelId !== input.modelId) {
+        await this.applyModel(state.acpSessionId, input.modelId, state)
         state.modelId = input.modelId
       }
       state.turns++
@@ -378,35 +386,50 @@ export class AntigravityRuntime {
       mcpServers: this.mcpServers(input.sessionId),
       systemPromptAppend: append,
     })
-    this.log("ACP session created", { acpSessionId: created.sessionId })
+    const modelConfigId = created.configOptions?.find((option) => option.id === "model")?.id
+    const thoughtConfigId = created.configOptions?.find((option) => option.id === "thought_level" || option.id === "thinking_level")?.id
+    const canSetModel = Boolean(modelConfigId || created.models?.availableModels?.length)
+    this.log("ACP session created", { acpSessionId: created.sessionId, modelConfigId, thoughtConfigId })
     state = {
       key,
       openCodeSessionId: input.sessionId,
       acpSessionId: created.sessionId,
-      modelId: input.modelId,
+      modelId: canSetModel ? input.modelId : undefined,
+      canSetModel,
+      modelConfigId,
+      thoughtConfigId,
       ephemeral: !primary,
       turns: 1,
     }
-    await this.applyModel(state.acpSessionId, input.modelId)
+    if (canSetModel) {
+      await this.applyModel(state.acpSessionId, input.modelId, state)
+    } else {
+      this.log("ACP session exposes no model options; using the server default")
+    }
     this.sessions.set(key, state)
     return { state, fresh: true, handoff: conversationHandoff(input.prompt) }
   }
 
-  private async applyModel(sessionId: string, modelId: string): Promise<void> {
+  private async applyModel(sessionId: string, modelId: string, state?: SessionState): Promise<void> {
+    let original: unknown
     try {
       await this.client.setModel(sessionId, modelId)
       return
     } catch (error) {
+      original = error
       const message = error instanceof Error ? error.message : String(error)
-      if (!/unsupported|unknown method|method not found|-32601/i.test(message)) throw error
+      if (!/unsupported|unknown method|method not found|-32601|unknown model|-32602/i.test(message)) throw error
     }
-    const match = /^(.*)-(low|medium|high|xhigh)$/.exec(modelId)
-    if (!match) {
-      await this.client.setConfigOption(sessionId, "model", modelId)
-      return
+    const target = splitModelVariant(modelId)
+    try {
+      await this.client.setConfigOption(sessionId, state?.modelConfigId || "model", target.base)
+      if (target.thoughtLevel) {
+        await this.client.setConfigOption(sessionId, state?.thoughtConfigId || "thought_level", target.thoughtLevel)
+      }
+    } catch {
+      // The set_model error is more useful than a follow-up unknown config id error.
+      throw original instanceof Error ? original : new Error(String(original))
     }
-    await this.client.setConfigOption(sessionId, "model", match[1])
-    await this.client.setConfigOption(sessionId, "thinking_level", match[2] === "xhigh" ? "high" : match[2])
   }
 
   private async withSessionLock<T>(sessionId: string, operation: () => Promise<T>): Promise<T> {

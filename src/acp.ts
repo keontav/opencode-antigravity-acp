@@ -108,6 +108,18 @@ interface PendingRequest {
   signal?: AbortSignal
 }
 
+function formatErrorData(data: unknown): string {
+  if (data === undefined) return ""
+  let text = ""
+  try {
+    text = JSON.stringify(data) ?? ""
+  } catch {
+    text = String(data)
+  }
+  if (!text) return ""
+  return `\nACP error details: ${text.length > 4_000 ? `${text.slice(0, 4_000)}…` : text}`
+}
+
 function executable(file: string): boolean {
   try {
     if (!fs.statSync(file).isFile()) return false
@@ -318,7 +330,7 @@ export class AcpClient {
           if (!this.pending.delete(id)) return
           if (entry.timer) clearTimeout(entry.timer)
           signal.removeEventListener("abort", entry.onAbort!)
-          this.write({ jsonrpc: "2.0", method: "$/cancel_request", params: { id } })
+          this.write({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: id } })
           reject(signal.reason instanceof Error ? signal.reason : new Error(`${method} aborted`))
         }
         signal.addEventListener("abort", entry.onAbort, { once: true })
@@ -327,7 +339,7 @@ export class AcpClient {
         entry.timer = setTimeout(() => {
           if (!this.pending.delete(id)) return
           if (entry.signal && entry.onAbort) entry.signal.removeEventListener("abort", entry.onAbort)
-          this.write({ jsonrpc: "2.0", method: "$/cancel_request", params: { id } })
+          this.write({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: id } })
           reject(new Error(`${method} timed out after ${timeoutMs}ms`))
         }, timeoutMs)
       }
@@ -435,7 +447,7 @@ export class AcpClient {
       if (entry.signal && entry.onAbort) entry.signal.removeEventListener("abort", entry.onAbort)
       if (message.error) {
         const code = message.error.code !== undefined ? ` (ACP code ${message.error.code})` : ""
-        entry.reject(new Error(`${message.error.message || JSON.stringify(message.error)}${code}`))
+        entry.reject(new Error(`${message.error.message || JSON.stringify(message.error)}${code}${formatErrorData(message.error.data)}`))
       } else {
         entry.resolve(message.result)
       }
