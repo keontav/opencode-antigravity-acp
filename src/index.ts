@@ -2,7 +2,7 @@ import { Model, Plugin, Provider } from "@opencode/plugin"
 import { AcpClient, resolveAcpBinary, type AcpAuthMethod, type AcpMcpServer } from "./acp"
 import { FALLBACK_MODELS, type AcpDiscoveredModel } from "./models"
 import { AntigravityRuntime, sanitizeAcpToolHistory } from "./runtime"
-import { titleFromMessages } from "./prompt"
+import { cleanupAttachments, titleFromMessages } from "./prompt"
 
 const PROVIDER_ID = "google-acp" as Provider.ID
 const PACKAGE = `aisdk:${PROVIDER_ID}`
@@ -17,7 +17,15 @@ function authMethod(value: unknown): AcpAuthMethod {
 function booleanOption(value: unknown, fallback: boolean): boolean {
   if (value === undefined || value === null) return fallback
   if (typeof value === "boolean") return value
-  return !/^(false|0|no|off)$/i.test(String(value))
+  const text = String(value).trim()
+  if (!text) return fallback
+  return !/^(false|0|no|off)$/i.test(text)
+}
+
+function numberOption(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === "") return undefined
+  const number = Number(value)
+  return Number.isFinite(number) && number > 0 ? number : undefined
 }
 
 async function configuredMcpServers(ctx: Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0]): Promise<AcpMcpServer[]> {
@@ -77,6 +85,7 @@ export default Plugin.define({
       cwd: ctx.location.directory,
       debug,
       onLog: log,
+      promptTimeoutMs: numberOption(options.promptTimeoutMs ?? process.env.ANTIGRAVITY_ACP_PROMPT_TIMEOUT_MS),
     })
     const contextSizes = new Map<string, number>()
     const contextReloads = new Set<string>()
@@ -226,8 +235,16 @@ export default Plugin.define({
     const eventAbort = new AbortController()
     void (async () => {
       try {
-        for await (const event of ctx.event.subscribe({ types: ["session.deleted"], signal: eventAbort.signal })) {
-          await runtime.forgetSession(event.data.sessionID)
+        for await (const event of ctx.event.subscribe({
+          types: ["session.deleted", "session.moved", "session.instructions.updated"],
+          signal: eventAbort.signal,
+        })) {
+          if (event.type === "session.instructions.updated") {
+            runtime.markInstructionsChanged(event.data.sessionID)
+          } else {
+            // A moved session needs a session created in its new directory.
+            await runtime.forgetSession(event.data.sessionID)
+          }
         }
       } catch (error) {
         if (!eventAbort.signal.aborted) log("warn", "Session event subscription stopped", error)
@@ -241,10 +258,12 @@ export default Plugin.define({
       eventAbort.abort()
       await runtime.dispose()
       await client.stop()
+      cleanupAttachments()
     }
     } catch (error) {
       await runtime.dispose().catch(() => undefined)
       await client.stop().catch(() => undefined)
+      cleanupAttachments()
       throw error
     }
   },

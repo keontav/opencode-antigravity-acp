@@ -48,12 +48,12 @@ describe("ACP session resume", () => {
 })
 
 describe("ACP session mode", () => {
-  it("sends session/set_mode", async () => {
+  it("uses the config option route for session modes", async () => {
     const { client, calls } = stubClient()
     await client.setMode("session-1", "yolo")
 
     expect(calls).toEqual([
-      { method: "session/set_mode", params: { sessionId: "session-1", modeId: "yolo" }, timeoutMs: 10_000 },
+      { method: "session/set_config_option", params: { sessionId: "session-1", configId: "mode", value: "yolo" }, timeoutMs: 10_000 },
     ])
   })
 })

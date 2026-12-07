@@ -1,6 +1,6 @@
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, writeFileSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -17,17 +17,136 @@ export interface AcpPromptContent {
   blocks: AcpPromptBlock[]
 }
 
-const ATTACHMENT_DIR = join(tmpdir(), "opencode-antigravity-attachments")
+const ATTACHMENT_FILES = new Set<string>()
+let attachmentDir: string | undefined
+
+function attachmentDirectory(): string {
+  if (!attachmentDir) attachmentDir = mkdtempSync(join(tmpdir(), "opencode-antigravity-"))
+  return attachmentDir
+}
 
 function partText(part: any): string {
   if (!part) return ""
   if (part.type === "text" && typeof part.text === "string") return part.text
   if (part.type === "reasoning" && typeof part.text === "string") return part.text
   if (part.type === "file") return `[attachment: ${part.filename || part.mediaType || "file"}]`
-  if (part.type === "tool-call") return `[tool call ${part.toolName}: ${safeStringify(part.input)}]`
-  if (part.type === "tool-result") return `[tool result ${part.toolName}: ${safeStringify(part.output)}]`
+  if (part.type === "tool-call") return `[tool call ${part.toolName || part.name}: ${safeStringify(part.input)}]`
+  if (part.type === "tool-result") return `[tool result ${part.toolName || part.name}: ${safeStringify(part.output ?? part.result)}]`
   if (part.type === "tool-approval-response") return `[tool approval: ${part.approved ? "approved" : "denied"}]`
+  if (part.type === "compaction") {
+    return typeof part.text === "string" && part.text.trim() ? `Checkpoint: ${part.text.trim()}` : "[checkpoint]"
+  }
   return safeStringify(part)
+}
+
+function messageContent(message: any): any[] {
+  if (typeof message?.content === "string") return [{ type: "text", text: message.content }]
+  return Array.isArray(message?.content) ? message.content : []
+}
+
+function stableValue(value: unknown): string {
+  if (value === null || value === undefined) return "null"
+  if (typeof value !== "object") return safeStringify(value)
+  if (Array.isArray(value)) return `[${value.map(stableValue).join(",")}]`
+  return `{${Object.keys(value as Record<string, unknown>).sort().map((key) => `${JSON.stringify(key)}:${stableValue((value as Record<string, unknown>)[key])}`).join(",")}}`
+}
+
+function toolInputValue(value: unknown): unknown {
+  if (typeof value !== "string") return value
+  try {
+    return JSON.parse(value)
+  } catch {
+    return value
+  }
+}
+
+function toolInputKey(value: unknown): string {
+  return stableValue(toolInputValue(value))
+}
+
+function messageHistoryKey(message: any): string {
+  const parts = messageContent(message).map((part: any) => {
+    switch (part?.type) {
+      case "text":
+        return `text:${part.text ?? ""}`
+      case "reasoning":
+        // ACP never saw the stored assistant reasoning, so changes to it are
+        // not a reason to discard the session.
+        return ""
+      case "tool-call":
+        return `call:${part.toolName ?? part.name ?? ""}:${toolInputKey(part.input)}`
+      case "tool-result":
+        return `result:${part.toolName ?? part.name ?? ""}:${stableValue(part.output ?? part.result)}`
+      case "compaction":
+        return `compaction:${part.text ?? part.encrypted ?? part.provider ?? ""}`
+      case "file":
+        return `file:${part.filename ?? ""}:${part.mediaType ?? ""}`
+      default:
+        return `${part?.type ?? "unknown"}`
+    }
+  })
+  return `${message?.role ?? "unknown"}:${parts.join("|")}`
+}
+
+/** Non-system prompt messages. Their order is the OpenCode conversation order. */
+export function promptHistory(prompt: LanguageModelV3Prompt): any[] {
+  return prompt.filter((message) => message.role !== "system")
+}
+
+/** Stable digest of a prompt-prefix, used to notice edits, reverts and compaction. */
+export function historySignature(messages: readonly any[]): string {
+  return createHash("sha256").update(messages.map(messageHistoryKey).join("\n")).digest("hex")
+}
+
+/**
+ * Digest of the assistant content this provider streamed. Text grouping is
+ * ignored so a block split on the wire still matches the stored message.
+ */
+export function assistantResponseSignature(messageOrContent: any): string {
+  const content = Array.isArray(messageOrContent) ? messageOrContent : messageContent(messageOrContent)
+  const texts: string[] = []
+  const calls: string[] = []
+  for (const part of content) {
+    if (part?.type === "text" && typeof part.text === "string") texts.push(part.text)
+    else if (part?.type === "tool-call") calls.push(`${part.toolName ?? part.name ?? ""}:${toolInputKey(part.input)}`)
+  }
+  return createHash("sha256").update(`text:${texts.join("").trim()}\ntools:${calls.join("\n")}`).digest("hex")
+}
+
+export function messageHasCompaction(message: any): boolean {
+  return messageContent(message).some((part: any) => part?.type === "compaction")
+}
+
+/**
+ * Date, time and environment lines change between turns without changing what
+ * the agent was told to do. Replace them before comparing system prompts.
+ */
+export function normalizeSystemPrompt(text: string): string {
+  return text
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*(?:today(?:'s date)?|current date(?: and time)?|date|time|timestamp|datetime|environment|platform|operating system|os|arch(?:itecture)?|cwd|current working directory|working directory|workspace(?: root)?|project root|shell|locale|timezone|time zone|user|username|home(?: directory)?|host(?:name)?)\s*[:=]/i.test(line))
+    .map((line) => line
+      .replace(/\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day)?\b,?\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}\b/gi, "<date>")
+      .replace(/\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}\b/gi, "<date>")
+      .replace(/\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?\b/g, "<date>")
+      .replace(/\b\d{1,2}[/.]\d{1,2}[/.]\d{2,4}\b/g, "<date>")
+      .replace(/\b\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\s*(?:am|pm)?\b/gi, "<time>"))
+    .join("\n")
+}
+
+/** Signature of the agent, tools, skills and normalized system prompt. */
+export function configurationSignature(input: {
+  agent?: string
+  tools: readonly string[]
+  skills: readonly string[]
+  system: string
+}): string {
+  return createHash("sha256").update(JSON.stringify({
+    agent: input.agent || "",
+    tools: [...input.tools].sort(),
+    skills: [...input.skills].sort(),
+    system: normalizeSystemPrompt(input.system),
+  })).digest("hex")
 }
 
 function messageText(message: any): string {
@@ -100,14 +219,39 @@ function isTextual(mediaType: string): boolean {
   )
 }
 
-// shortcut: attachment temp files are not cleaned up; add disposal cleanup if this grows.
+// shortcut: attachment temp files last for the plugin process; cleanupAttachments removes them on dispose.
 function writeAttachment(bytes: Uint8Array, filename: string): string {
   const safeName = basename(filename).replace(/[^a-zA-Z0-9._-]/g, "_") || "attachment"
   const hash = createHash("sha256").update(bytes).update(safeName).digest("hex").slice(0, 16)
-  const path = join(ATTACHMENT_DIR, `${hash}-${safeName}`)
-  mkdirSync(ATTACHMENT_DIR, { recursive: true })
-  if (!existsSync(path)) writeFileSync(path, bytes)
+  const path = join(attachmentDirectory(), `${hash}-${safeName}`)
+  if (!ATTACHMENT_FILES.has(path)) {
+    try {
+      writeFileSync(path, bytes, { mode: 0o600, flag: "wx" })
+    } catch (error: any) {
+      if (error?.code !== "EEXIST") throw error
+    }
+    ATTACHMENT_FILES.add(path)
+  }
   return path
+}
+
+export function cleanupAttachments(): void {
+  for (const file of ATTACHMENT_FILES) {
+    try {
+      rmSync(file, { force: true })
+    } catch {
+      // Already removed.
+    }
+  }
+  ATTACHMENT_FILES.clear()
+  if (attachmentDir) {
+    try {
+      rmSync(attachmentDir, { recursive: true, force: true })
+    } catch {
+      // Already removed.
+    }
+    attachmentDir = undefined
+  }
 }
 
 function fileBlock(part: any): AcpPromptBlock | undefined {
@@ -117,7 +261,11 @@ function fileBlock(part: any): AcpPromptBlock | undefined {
   const data = attachmentData(part.data)
 
   if (data?.kind === "url") {
-    return { type: "resource_link", uri: data.url.href, name: filename, mimeType: mediaType || undefined }
+    // ACP resolves resource_link as a local path; remote URLs become text.
+    if (data.url.protocol === "file:") {
+      return { type: "resource_link", uri: data.url.href, name: filename, mimeType: mediaType || undefined }
+    }
+    return { type: "text", text: `[attachment: ${filename} (${data.url.href})]` }
   }
 
   if (mediaType.startsWith("image/") || mediaType.startsWith("audio/")) {
@@ -134,66 +282,161 @@ function fileBlock(part: any): AcpPromptBlock | undefined {
     return text === undefined ? undefined : { type: "text", text: `[file: ${filename}]\n${text}` }
   }
 
-  if (data?.kind !== "bytes") return undefined
-  return { type: "resource_link", uri: pathToFileURL(writeAttachment(data.bytes, filename)).href, name: filename, mimeType: mediaType || undefined }
+  if (data?.kind !== "bytes" || mediaType !== "application/pdf") return undefined
+  return { type: "resource_link", uri: pathToFileURL(writeAttachment(data.bytes, filename)).href, name: filename, mimeType: mediaType }
+}
+
+/** User messages that belong to the current request (after the last assistant turn). */
+export function currentUserIndices(prompt: LanguageModelV3Prompt): number[] {
+  let lastAssistant = -1
+  for (let i = 0; i < prompt.length; i++) {
+    if (prompt[i].role === "assistant") lastAssistant = i
+  }
+  const indices: number[] = []
+  for (let i = lastAssistant + 1; i < prompt.length; i++) {
+    if (prompt[i].role === "user") indices.push(i)
+  }
+  return indices
 }
 
 export function latestUserContent(prompt: LanguageModelV3Prompt): AcpPromptContent {
-  let index = -1
-  for (let i = prompt.length - 1; i >= 0; i--) {
-    if (prompt[i].role === "user") {
-      index = i
-      break
-    }
-  }
-  if (index < 0) {
-    const text = prompt.map(messageText).filter(Boolean).join("\n\n") || "Continue."
-    return { text, blocks: [{ type: "text", text }] }
-  }
+  const indices = currentUserIndices(prompt)
+  // A prompt with no current user turn is not a request to replay old history.
+  if (!indices.length) return { text: "Continue.", blocks: [{ type: "text", text: "Continue." }] }
 
-  const message = prompt[index] as any
   const blocks: AcpPromptContent["blocks"] = []
   const textParts: string[] = []
-  for (const part of message.content || []) {
-    if (part.type === "text") {
-      textParts.push(part.text)
-      blocks.push({ type: "text", text: part.text })
-    } else {
-      const block = fileBlock(part)
-      if (block) {
-        blocks.push(block)
-        if (block.type === "text") textParts.push(block.text)
+  const labelled = indices.length > 1
+  for (let n = 0; n < indices.length; n++) {
+    const message = prompt[indices[n]] as any
+    const before = blocks.length
+    const label = `[User message ${n + 1} of ${indices.length}]`
+    if (labelled) {
+      blocks.push({ type: "text", text: label })
+      textParts.push(label)
+    }
+    for (const part of messageContent(message)) {
+      if (part.type === "text") {
+        textParts.push(part.text)
+        blocks.push({ type: "text", text: part.text })
       } else {
-        const text = partText(part)
-        if (text) {
-          textParts.push(text)
-          blocks.push({ type: "text", text })
+        const block = fileBlock(part)
+        if (block) {
+          blocks.push(block)
+          if (block.type === "text") textParts.push(block.text)
+        } else {
+          const text = partText(part)
+          if (text) {
+            textParts.push(text)
+            blocks.push({ type: "text", text })
+          }
         }
       }
+    }
+    if (blocks.length === before && labelled) {
+      blocks.pop()
+      textParts.pop()
     }
   }
   if (!blocks.length) blocks.push({ type: "text", text: "Continue." })
   return { text: textParts.join("\n\n"), blocks }
 }
 
-export function conversationHandoff(prompt: LanguageModelV3Prompt, limit = 32_000): string {
-  let lastUser = -1
-  for (let i = prompt.length - 1; i >= 0; i--) {
-    if (prompt[i].role === "user") {
-      lastUser = i
+const HANDOFF_HEADER = "Historical conversation context from earlier turns (not a new user request):"
+const HANDOFF_TRUNCATED = "[Earlier conversation truncated]"
+
+interface HandoffEntry {
+  excluded: boolean
+  realUser: boolean
+  text: string
+}
+
+function handoffEntry(message: any, excluded: boolean): HandoffEntry | undefined {
+  const parts = messageContent(message)
+  const segments: string[] = []
+  let realUser = false
+  let checkpoint = false
+  for (const part of parts) {
+    if (part?.type === "compaction") {
+      checkpoint = true
+      const text = typeof part.text === "string" ? part.text.trim() : ""
+      segments.push(text ? `Checkpoint: ${text}` : "[checkpoint]")
+      continue
+    }
+    const text = partText(part).trim()
+    if (!text) continue
+    if (message.role === "user") realUser = true
+    segments.push(text)
+  }
+  if (!segments.length) return undefined
+  const role = message.role === "assistant" ? "Assistant" : message.role === "tool" ? "Tool" : message.role === "user" ? "User" : "Message"
+  const text = checkpoint && !realUser ? segments.join("\n") : `${role}: ${segments.join("\n")}`
+  return { excluded, realUser, text }
+}
+
+/**
+ * Message-boundary handoff. The first real user request and the newest
+ * checkpoint are pinned; remaining budget goes to the newest messages first,
+ * so the oldest middle messages are dropped. A single oversized message is
+ * kept whole rather than cut mid-message.
+ */
+export function conversationHandoff(
+  prompt: LanguageModelV3Prompt,
+  limit = 32_000,
+  options: { exclude?: Iterable<number> } = {},
+): string {
+  const excluded = new Set(options.exclude ?? currentUserIndices(prompt))
+  const entries: HandoffEntry[] = []
+  let latestCheckpoint = -1
+  prompt.forEach((message, index) => {
+    if (message.role === "system") return
+    const entry = handoffEntry(message, excluded.has(index))
+    if (!entry) return
+    if (entry.text.includes("Checkpoint:")) latestCheckpoint = entries.length
+    entries.push(entry)
+  })
+  if (!entries.length) return ""
+
+  const firstUser = entries.findIndex((entry) => entry.realUser && !entry.excluded)
+  const keep = new Set<number>()
+  if (firstUser >= 0) keep.add(firstUser)
+  if (latestCheckpoint >= 0) keep.add(latestCheckpoint)
+  const available = entries.map((_entry, index) => index).filter((index) => !entries[index].excluded || keep.has(index))
+  const newest = available[available.length - 1]
+
+  let budget = limit - HANDOFF_HEADER.length - HANDOFF_TRUNCATED.length - 8
+  for (const index of keep) budget -= entries[index].text.length + 2
+  for (let i = available.length - 1; i >= 0; i--) {
+    const index = available[i]
+    if (keep.has(index)) continue
+    const cost = entries[index].text.length + 2
+    if (cost <= budget) {
+      keep.add(index)
+      budget -= cost
+    } else if (index === newest) {
+      // Keeping the newest whole is better than cutting it mid-message.
+      keep.add(index)
+      budget -= cost
+    } else {
       break
     }
   }
-  const lines: string[] = []
-  for (let i = 0; i < prompt.length; i++) {
-    if (i === lastUser || prompt[i].role === "system") continue
-    const text = messageText(prompt[i]).trim()
-    if (!text) continue
-    lines.push(`${prompt[i].role === "assistant" ? "Assistant" : prompt[i].role === "tool" ? "Tool" : "User"}: ${text}`)
-  }
-  const handoff = lines.join("\n\n")
-  if (handoff.length <= limit) return handoff
-  return `[Earlier conversation truncated]\n\n${handoff.slice(-limit)}`
+
+  const rendered: string[] = []
+  let pendingTruncation = false
+  entries.forEach((entry, index) => {
+    if (keep.has(index)) {
+      if (pendingTruncation) {
+        rendered.push(HANDOFF_TRUNCATED)
+        pendingTruncation = false
+      }
+      rendered.push(entry.text)
+    } else if (!entry.excluded) {
+      pendingTruncation = true
+    }
+  })
+  if (!rendered.length) return ""
+  return `${HANDOFF_HEADER}\n\n${rendered.join("\n\n")}`
 }
 
 export function buildSystemAppend(input: {
@@ -261,8 +504,14 @@ export function titleSource(prompt: string): string {
     .split("\n")
     .map((line) => line.trim())
     .filter(Boolean)
-  const user = lines.find((line) => /^user:/i.test(line))
-  return user ? user.replace(/^User:\s*/i, "") : lines[0] || ""
+    const users = lines.filter((line) => /^user:/i.test(line))
+  if (users.length) return users[users.length - 1].replace(/^User:\s*/i, "")
+  const original = lines.findIndex((line) => /^Original request:/i.test(line))
+  if (original >= 0) {
+    const after = lines.slice(original + 1).find((line) => !/^(?:Recent conversation|Current title|Reply with)/i.test(line))
+    return after || lines[original].replace(/^Original request:\s*/i, "")
+  }
+  return lines.find((line) => !/^(?:Original request|Recent conversation|Current title|Reply with|Assistant):/i.test(line)) || ""
 }
 
 export function titleFromMessages(messages: LanguageModelV3Prompt, existing?: string): string | undefined {

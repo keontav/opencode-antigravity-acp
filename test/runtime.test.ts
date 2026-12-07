@@ -1,13 +1,39 @@
 import { describe, expect, it } from "bun:test"
 import { AntigravityRuntime, convertUsage, finishReason, openCodeToolCall, sanitizeAcpToolHistory } from "../src/runtime"
 
-function runtimeWith(client: unknown): AntigravityRuntime {
-  return new AntigravityRuntime({ location: { directory: "/tmp" } } as any, client as any, {
+function runtimeWith(client: unknown, ctx: Record<string, unknown> = {}): AntigravityRuntime {
+  return new AntigravityRuntime({ location: { directory: "/tmp" }, ...ctx } as any, client as any, {
     bridgeSkills: false,
     bridgeTools: false,
     autoApprove: false,
     configuredMcpServers: [],
   })
+}
+
+function storageStub(entries: Record<string, unknown> = {}) {
+  const data = new Map<string, unknown>(Object.entries(entries))
+  return {
+    data,
+    storage: {
+      get: async (key: string) => data.get(key),
+      set: async (key: string, value: unknown) => { data.set(key, value) },
+      remove: async (key: string) => { data.delete(key) },
+    },
+  }
+}
+
+async function turn(runtime: AntigravityRuntime, prompt: any[], parts: any[] = []): Promise<void> {
+  await (runtime as any).runStream(
+    (part: unknown) => parts.push(part),
+    () => {},
+    "model",
+    { prompt },
+    "session",
+    "primary",
+    "build",
+    new AbortController().signal,
+    { cancelled: false, closed: false },
+  )
 }
 
 const state = {
@@ -508,7 +534,7 @@ describe("cross-provider history replay", () => {
     expect(messages[0].content).toEqual([{ type: "text", text: "hi" }])
   })
 
-  it("normalizes compaction, effort, and ACP media parts", () => {
+  it("normalizes compaction and ACP media parts, keeping effort updates", () => {
     const messages: any[] = [
       {
         role: "user",
@@ -529,10 +555,19 @@ describe("cross-provider history replay", () => {
     expect(messages[0].content).toEqual([
       { type: "text", text: "Summary of earlier work." },
       { type: "text", text: "after" },
+      { type: "effort", effort: "high" },
       { type: "text", text: "[Antigravity media reference: img-1]" },
       { type: "media", media: { source: { type: "ref", provider: "openai", id: "img-2" } } },
     ])
     expect(messages[1].content).toEqual([{ type: "text", text: "[Antigravity context compaction summary unavailable]" }])
+  })
+
+  it("leaves tool-role messages untouched", () => {
+    const messages: any[] = [
+      { role: "tool", content: [{ type: "tool-result", id: "1", name: "acp_legacy", providerExecuted: true, result: { type: "text", value: "ok" } }] },
+    ]
+    sanitizeAcpToolHistory(messages)
+    expect(messages[0].content).toEqual([{ type: "tool-result", id: "1", name: "acp_legacy", providerExecuted: true, result: { type: "text", value: "ok" } }])
   })
 
   it("keeps compaction parts that belong to the target provider", () => {
@@ -543,5 +578,210 @@ describe("cross-provider history replay", () => {
     sanitizeAcpToolHistory(messages, "anthropic")
     expect(messages[0].content).toEqual([{ type: "compaction", provider: "anthropic", text: "keep me" }])
     expect(messages[1].content).toEqual([{ type: "text", text: "rewrite me" }])
+  })
+})
+
+function continuationClient(response = "acp answer") {
+  const prompts: any[][] = []
+  const closed: string[] = []
+  let created = 0
+  const client = {
+    isClosed: false,
+    newSession: async () => ({ sessionId: `acp-${++created}`, configOptions: [{ id: "model" }] }),
+    closeSession: async (sessionId: string) => { closed.push(sessionId) },
+    setModel: async () => {},
+    setConfigOption: async () => {},
+    subscribe: (_sessionId: string, callback: (update: unknown) => void) => {
+      callback({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: response } })
+      return () => {}
+    },
+    prompt: async (_sessionId: string, blocks: any[]) => {
+      prompts.push(blocks)
+      return { stopReason: "end_turn" }
+    },
+  }
+  return { client, prompts, closed, created: () => created }
+}
+
+const assistant = (text: string) => ({ role: "assistant", content: [{ type: "text", text }] })
+const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] })
+
+describe("ACP prompt continuity", () => {
+  it("sends only the new user messages after a matching ACP response", async () => {
+    const fake = continuationClient()
+    const runtime = runtimeWith(fake.client)
+    ;(runtime as any).contexts.set("session", { system: [], tools: [], agent: "build" })
+    await turn(runtime, [user("first request")])
+    const state = (runtime as any).sessions.get("session")
+    expect(state.historyLength).toBe(1)
+    expect(state.responseHash).toBeTruthy()
+
+    await turn(runtime, [user("first request"), assistant("acp answer"), user("steer")])
+    expect(fake.prompts).toHaveLength(2)
+    const sent = fake.prompts[1].map((block: any) => block.text).join("\n")
+    expect(sent).toContain("steer")
+    expect(sent).not.toContain("first request")
+    expect(sent).not.toContain("Historical conversation context")
+    expect(fake.created()).toBe(1)
+  })
+
+  it("recreates the ACP session and sends a handoff when a foreign assistant turn appears", async () => {
+    const fake = continuationClient()
+    const runtime = runtimeWith(fake.client)
+    ;(runtime as any).contexts.set("session", { system: [], tools: [], agent: "build" })
+    await turn(runtime, [user("first request")])
+
+    await turn(runtime, [user("first request"), assistant("foreign answer"), user("steer")])
+    expect(fake.created()).toBe(2)
+    expect(fake.closed).toContain("acp-1")
+    const sent = fake.prompts[1].map((block: any) => block.text).join("\n")
+    expect(sent).toContain("Historical conversation context")
+    expect(sent).toContain("first request")
+    expect(sent).toContain("foreign answer")
+    expect(sent).toContain("steer")
+  })
+
+  it("recreates when the prompt prefix was edited", async () => {
+    const fake = continuationClient()
+    const runtime = runtimeWith(fake.client)
+    ;(runtime as any).contexts.set("session", { system: [], tools: [], agent: "build" })
+    await turn(runtime, [user("first request")])
+
+    await turn(runtime, [user("edited request"), assistant("acp answer"), user("steer")])
+    expect(fake.created()).toBe(2)
+  })
+})
+
+describe("ACP session persistence", () => {
+  it("prefers resuming a persisted session and does not create a new one", async () => {
+    const { storage } = storageStub({
+      "antigravity-acp.session.session": { acpSessionId: "acp-old", modelId: "model", agent: "build", cwd: "/old" },
+    })
+    const resumes: any[] = []
+    let created = 0
+    const client = {
+      isClosed: false,
+      newSession: async () => { created++; return { sessionId: `acp-${created}`, configOptions: [{ id: "model" }] } },
+      resumeSession: async (params: any) => {
+        resumes.push(params)
+        return { sessionId: params.sessionId, configOptions: [{ id: "model" }], models: { currentModelId: "model" } }
+      },
+      closeSession: async () => {},
+      setModel: async () => {},
+      setConfigOption: async () => {},
+    }
+    const runtime = runtimeWith(client, { storage })
+    ;(runtime as any).contexts.set("session", { system: [], tools: [], agent: "build" })
+    const prepared = await (runtime as any).ensureSession({
+      sessionId: "session", kind: "primary", modelId: "model", agent: "build", prompt: [user("next")],
+    })
+    expect(prepared.fresh).toBe(false)
+    expect(resumes).toHaveLength(1)
+    expect(resumes[0].sessionId).toBe("acp-old")
+    expect(resumes[0].cwd).toBe("/tmp")
+    expect(created).toBe(0)
+    expect(prepared.state.acpSessionId).toBe("acp-old")
+  })
+
+  it("removes the stored session when resume fails and creates one with a handoff", async () => {
+    const { storage, data } = storageStub({
+      "antigravity-acp.session.session": { acpSessionId: "acp-gone", modelId: "model", agent: "build", cwd: "/tmp" },
+    })
+    let created = 0
+    const client = {
+      isClosed: false,
+      newSession: async () => { created++; return { sessionId: `acp-${created}`, configOptions: [{ id: "model" }] } },
+      resumeSession: async () => { throw new Error("Session not found") },
+      closeSession: async () => {},
+      setModel: async () => {},
+      setConfigOption: async () => {},
+    }
+    const runtime = runtimeWith(client, { storage })
+    ;(runtime as any).contexts.set("session", { system: [], tools: [], agent: "build" })
+    const prepared = await (runtime as any).ensureSession({
+      sessionId: "session",
+      kind: "primary",
+      modelId: "model",
+      agent: "build",
+      prompt: [user("before"), assistant("old answer"), user("now")],
+    })
+    expect(created).toBe(1)
+    expect(prepared.fresh).toBe(true)
+    expect(prepared.handoff).toContain("before")
+    expect(prepared.handoff).toContain("old answer")
+    expect(prepared.handoff).not.toContain("now")
+    expect((data.get("antigravity-acp.session.session") as any).acpSessionId).toBe("acp-1")
+  })
+
+  it("keeps the persisted session when the process disposes", async () => {
+    const { storage, data } = storageStub({
+      "antigravity-acp.session.session": { acpSessionId: "acp-old", cwd: "/tmp" },
+    })
+    const client = {
+      isClosed: false,
+      closeSession: async () => {},
+    }
+    const runtime = runtimeWith(client, { storage })
+    ;(runtime as any).sessions.set("session", {
+      key: "session", openCodeSessionId: "session", acpSessionId: "acp-live",
+      canSetModel: true, ephemeral: false, turns: 1,
+    })
+    await runtime.dispose()
+    expect(data.has("antigravity-acp.session.session")).toBe(true)
+  })
+
+  it("removes the persisted session when the OpenCode session is forgotten", async () => {
+    const { storage, data } = storageStub({
+      "antigravity-acp.session.session": { acpSessionId: "acp-old", cwd: "/tmp" },
+    })
+    const closed: string[] = []
+    const client = {
+      isClosed: false,
+      newSession: async () => ({ sessionId: "acp", configOptions: [{ id: "model" }] }),
+      closeSession: async (sessionId: string) => { closed.push(sessionId) },
+      setModel: async () => {},
+      setConfigOption: async () => {},
+      subscribe: () => () => {},
+      prompt: async () => ({ stopReason: "end_turn" }),
+    }
+    const runtime = runtimeWith(client, { storage })
+    ;(runtime as any).sessions.set("session", {
+      key: "session", openCodeSessionId: "session", acpSessionId: "acp-live",
+      canSetModel: true, ephemeral: false, turns: 1,
+    })
+    await runtime.forgetSession("session")
+    expect(data.has("antigravity-acp.session.session")).toBe(false)
+    expect(closed).toContain("acp-live")
+  })
+})
+
+describe("ACP configuration signature", () => {
+  it("keeps the session across daily date changes but recreates on instruction changes", async () => {
+    let created = 0
+    const client = {
+      isClosed: false,
+      newSession: async () => ({ sessionId: `acp-${++created}`, configOptions: [{ id: "model" }] }),
+      closeSession: async () => {},
+      setModel: async () => {},
+      setConfigOption: async () => {},
+    }
+    const runtime = runtimeWith(client)
+    ;(runtime as any).contexts.set("session", {
+      system: [{ type: "text", text: "Today's date: 2026-12-08\nDo the task." }], tools: [], agent: "build",
+    })
+    await (runtime as any).ensureSession({ sessionId: "session", kind: "primary", modelId: "model", agent: "build", prompt: [] })
+    ;(runtime as any).contexts.set("session", {
+      system: [{ type: "text", text: "Today's date: 2026-12-09\nDo the task." }], tools: [], agent: "build",
+    })
+    const same = await (runtime as any).ensureSession({ sessionId: "session", kind: "primary", modelId: "model", agent: "build", prompt: [] })
+    expect(same.fresh).toBe(false)
+    expect(created).toBe(1)
+
+    ;(runtime as any).contexts.set("session", {
+      system: [{ type: "text", text: "Do a different task." }], tools: [], agent: "build",
+    })
+    const changed = await (runtime as any).ensureSession({ sessionId: "session", kind: "primary", modelId: "model", agent: "build", prompt: [] })
+    expect(changed.fresh).toBe(true)
+    expect(created).toBe(2)
   })
 })

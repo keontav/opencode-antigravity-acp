@@ -122,14 +122,16 @@ function formatErrorData(data: unknown): string {
   return `\nACP error details: ${text.length > 4_000 ? `${text.slice(0, 4_000)}…` : text}`
 }
 
-function killProcessTree(pid: number | undefined): void {
+async function killProcessTree(pid: number | undefined): Promise<void> {
   if (!pid || !Number.isInteger(pid) || pid <= 0) return
+  if (process.platform === "win32") {
+    await new Promise<void>((resolve) => {
+      execFile("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true }, () => resolve())
+    })
+    return
+  }
   try {
-    if (process.platform === "win32") {
-      execFile("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true }, () => {})
-    } else {
-      process.kill(-pid, "SIGKILL")
-    }
+    process.kill(-pid, "SIGKILL")
   } catch {
     // The process or its group is already gone.
   }
@@ -196,6 +198,7 @@ export class AcpClient {
   private child?: ChildProcessWithoutNullStreams
   private nextId = 1
   private closed = true
+  private stopping = false
   private starting?: Promise<void>
   private pending = new Map<number, PendingRequest>()
   private listeners = new Map<string, Set<(update: AcpSessionUpdate) => void>>()
@@ -277,6 +280,7 @@ export class AcpClient {
     const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
       if (this.child !== child) return
       this.closed = true
+      if (!this.stopping) void killProcessTree(child.pid)
       const suffix = this.stderrTail ? `\n${this.stderrTail.slice(-2_000)}` : ""
       this.failAll(new Error(`Antigravity ACP exited (code=${code}, signal=${signal})${suffix}`))
     }
@@ -412,7 +416,11 @@ export class AcpClient {
   }
 
   setMode(sessionId: string, modeId: string): Promise<unknown> {
-    return this.request("session/set_mode", { sessionId, modeId }, 10_000)
+    return this.setConfigOption(sessionId, "mode", modeId).catch((error) => {
+      const message = error instanceof Error ? error.message : String(error)
+      if (!/unsupported|unknown method|method not found|-32601/i.test(message)) throw error
+      return this.request("session/set_mode", { sessionId, modeId }, 10_000)
+    })
   }
 
   setModel(sessionId: string, modelId: string): Promise<unknown> {
@@ -438,8 +446,11 @@ export class AcpClient {
   async stop(): Promise<void> {
     const child = this.child
     this.closed = true
+    this.stopping = true
     this.failAll(new Error("ACP client stopped"))
     if (!child || child.exitCode !== null || child.signalCode !== null) {
+      await killProcessTree(child?.pid)
+      this.stopping = false
       this.child = undefined
       return
     }
@@ -450,16 +461,23 @@ export class AcpClient {
     }
     const pid = child.pid
     await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        killProcessTree(pid)
+      let done = false
+      const finish = () => {
+        if (done) return
+        done = true
         resolve()
+      }
+      const timer = setTimeout(() => {
+        void killProcessTree(pid).finally(finish)
       }, 300)
       timer.unref?.()
       child.once("exit", () => {
         clearTimeout(timer)
-        resolve()
+        // The direct child may be gone while its descendants still run.
+        void killProcessTree(pid).finally(finish)
       })
     })
+    this.stopping = false
     this.child = undefined
   }
 
