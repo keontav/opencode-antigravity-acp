@@ -21,6 +21,8 @@ export interface RuntimeConfig {
   extraSystemPrompt?: string
   configuredMcpServers: AcpMcpServer[]
   debug?: boolean
+  /** Called once per observed model context window, for provider metadata updates. */
+  onContextSize?: (modelId: string, size: number) => void
 }
 
 interface CapturedContext {
@@ -444,16 +446,31 @@ function permissionResources(tool: AcpPermissionRequest["toolCall"]): string[] {
   return resources.length ? resources : [tool?.title || tool?.name || tool?.kind || "ACP tool"]
 }
 
-function convertUsage(usage?: AcpUsage, update?: { used?: number; size?: number }): LanguageModelV3Usage {
+/**
+ * ACP 1.5 reports net uncached input tokens and a total that includes cache
+ * reads/writes; ACP 1.4 reports gross input tokens. Both shapes share the same
+ * field names, so detect 1.5 by checking that the total is the inclusive sum.
+ */
+export function convertUsage(usage?: AcpUsage, update?: { used?: number; size?: number }): LanguageModelV3Usage {
   const input = Number(usage?.inputTokens || 0)
   const output = Number(usage?.outputTokens || 0)
   const reasoning = Number(usage?.thoughtTokens || 0)
   const cacheRead = Number(usage?.cachedReadTokens || 0)
   const cacheWrite = Number(usage?.cachedWriteTokens || 0)
+  const total = Number(usage?.totalTokens || 0)
+  const inclusive = cacheRead + cacheWrite > 0
+    && total > 0
+    && Math.abs(total - (input + cacheRead + cacheWrite + output)) <= 2
+  // Usage updates carry context occupancy even when the turn usage is absent.
+  const usedFallback = !input && Number(update?.used || 0) > 0 ? Number(update?.used) : 0
   return {
     inputTokens: {
-      total: input || undefined,
-      noCache: input ? Math.max(0, input - cacheRead - cacheWrite) : undefined,
+      total: inclusive ? input + cacheRead + cacheWrite : input || usedFallback || undefined,
+      noCache: inclusive
+        ? input
+        : input
+          ? Math.max(0, input - cacheRead - cacheWrite)
+          : usedFallback || undefined,
       cacheRead: cacheRead || undefined,
       cacheWrite: cacheWrite || undefined,
     },
@@ -469,14 +486,58 @@ function convertUsage(usage?: AcpUsage, update?: { used?: number; size?: number 
   }
 }
 
-function finishReason(raw?: string): LanguageModelV3GenerateResult["finishReason"] {
+export interface FinishDecision {
+  reason: LanguageModelV3GenerateResult["finishReason"]
+  error?: string
+}
+
+/**
+ * Maps an ACP stop reason exactly. Unknown reasons are a normal stop: mapping
+ * them to `error` would surface OpenCode's retry/continue loops for routine
+ * provider-specific values.
+ */
+export function finishReason(raw?: string, usage?: { used?: number; size?: number }): FinishDecision {
   const value = (raw || "").toLowerCase()
-  if (value.includes("max") || value.includes("length")) return { unified: "length", raw }
-  if (value.includes("cancel") || value.includes("abort")) return { unified: "stop", raw }
-  if (value.includes("filter") || value.includes("safety")) return { unified: "content-filter", raw }
-  if (value.includes("refusal")) return { unified: "stop", raw }
-  if (value.includes("error")) return { unified: "error", raw }
-  return { unified: "stop", raw }
+  switch (value) {
+    case "max_tokens":
+      if (usage?.used !== undefined && usage.size !== undefined && usage.size > 0 && usage.used >= 0.98 * usage.size) {
+        return { reason: { unified: "error", raw }, error: "Antigravity context window is exhausted" }
+      }
+      return { reason: { unified: "length", raw } }
+    case "max_turn_requests":
+    case "cancelled":
+    case "canceled":
+    case "end_turn":
+      return { reason: { unified: "stop", raw } }
+    case "refusal":
+      return {
+        reason: { unified: "error", raw },
+        error: "Antigravity quota exhausted: the request was refused because the account's usage quota is exhausted (QUOTA_EXHAUSTED). Wait for the quota to reset or switch accounts/models.",
+      }
+    default:
+      return { reason: { unified: "stop", raw } }
+  }
+}
+
+const ERROR_NOTICE_PATTERNS: readonly RegExp[] = [
+  /^Agent execution error\b/i,
+  /^Usage Limit Reached\b/i,
+  /^The MCP server '.+' failed to initialize\b/i,
+  /^MCP load failed\b/i,
+  /^Error \d+, Message:/,
+  /\b(?:RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|PERMISSION_DENIED)\b/,
+  /API error \(attempt\b/i,
+]
+
+const ERROR_NOTICE_LIMIT = 2_000
+
+function isErrorNotice(text: string): boolean {
+  const value = text.trimStart()
+  return ERROR_NOTICE_PATTERNS.some((pattern) => pattern.test(value))
+}
+
+function truncateNotice(text: string): string {
+  return text.length > ERROR_NOTICE_LIMIT ? `${text.slice(0, ERROR_NOTICE_LIMIT)}…` : text
 }
 
 export class AntigravityRuntime {
@@ -488,6 +549,7 @@ export class AntigravityRuntime {
   private readonly sessions = new Map<string, SessionState>()
   private readonly queues = new Map<string, Promise<void>>()
   private readonly activeStreams = new Set<StreamControl>()
+  private readonly contextSizes = new Map<string, number>()
   private modelCatalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS
 
   constructor(ctx: Context, client: AcpClient, config: RuntimeConfig) {
@@ -508,6 +570,16 @@ export class AntigravityRuntime {
     if (!this.config.debug) return
     if (data === undefined) console.error(`[google-acp] ${message}`)
     else console.error(`[google-acp] ${message}`, data)
+  }
+
+  private recordContextSize(modelId: string, size: number): void {
+    if (!(size > 0) || this.contextSizes.get(modelId) === size) return
+    this.contextSizes.set(modelId, size)
+    try {
+      this.config.onContextSize?.(modelId, size)
+    } catch (error) {
+      this.log("Context size callback failed", error)
+    }
   }
 
   async start(): Promise<void> {
@@ -832,6 +904,7 @@ export class AntigravityRuntime {
     let reasoningId: string | undefined
     let counter = 0
     let usageUpdate: { used?: number; size?: number } | undefined
+    let errorNotice: string | undefined
     let cancelSent = false
     const tools = new Map<string, AcpToolStreamState>()
 
@@ -891,7 +964,11 @@ export class AntigravityRuntime {
           }
           return reasoningId
         },
-        setUsage: (value) => { usageUpdate = value },
+        setUsage: (value) => {
+          usageUpdate = value
+          if (value.size !== undefined) this.recordContextSize(modelId, value.size)
+        },
+        noteError: (text) => { errorNotice = errorNotice || text },
       }))
 
       const latest = latestUserContent(options.prompt)
@@ -906,7 +983,21 @@ export class AntigravityRuntime {
       closeText()
       closeReasoning()
       finishTools()
-      emit({ type: "finish", finishReason: finishReason(result.stopReason), usage: convertUsage(result.usage, usageUpdate) })
+      const usage = convertUsage(result.usage, usageUpdate)
+      const decision = finishReason(result.stopReason, usageUpdate)
+      if (errorNotice) {
+        // The ACP server reports execution failures as assistant text; strip
+        // that prose and surface it as a real error while keeping any text
+        // already streamed before the failure.
+        const notice = decision.error && !/quota/i.test(errorNotice) && (result.stopReason || "").toLowerCase() === "refusal"
+          ? `${errorNotice}\n\n${decision.error}`
+          : errorNotice
+        emit({ type: "error", error: new Error(notice) })
+        emit({ type: "finish", finishReason: { unified: "error", raw: result.stopReason || "error" }, usage })
+        return
+      }
+      if (decision.error) emit({ type: "error", error: new Error(decision.error) })
+      emit({ type: "finish", finishReason: decision.reason, usage })
     } catch (error) {
       this.log("ACP turn failed", error)
       closeText()
@@ -945,6 +1036,7 @@ export class AntigravityRuntime {
       startText: () => string
       startReasoning: () => string
       setUsage: (value: { used?: number; size?: number }) => void
+      noteError?: (text: string) => void
     },
   ): void {
     this.log("ACP update", { type: update.sessionUpdate, toolCallId: update.toolCallId, status: update.status })
@@ -952,6 +1044,10 @@ export class AntigravityRuntime {
       const content = update.content as { type?: string; text?: string } | undefined
       const text = content?.text
       if (typeof text !== "string" || !text) return
+      if (isErrorNotice(text)) {
+        io.noteError?.(truncateNotice(text.trim()))
+        return
+      }
       io.closeReasoning()
       const id = io.startText()
       emit({ type: "text-delta", id, delta: text })
@@ -1068,7 +1164,7 @@ export class AntigravityRuntime {
 
 class AntigravityLanguageModel implements LanguageModelV3 {
   readonly specificationVersion = "v3" as const
-  readonly provider = "google"
+  readonly provider = "google-acp"
   readonly modelId: string
   readonly supportedUrls: Record<string, RegExp[]> = {}
   private readonly runtime: AntigravityRuntime
@@ -1088,6 +1184,7 @@ class AntigravityLanguageModel implements LanguageModelV3 {
     const content: LanguageModelV3GenerateResult["content"] = []
     let finishReason: LanguageModelV3GenerateResult["finishReason"] = { unified: "stop", raw: undefined }
     let usage: LanguageModelV3Usage = convertUsage()
+    const warnings: LanguageModelV3GenerateResult["warnings"] = []
     let error: unknown
     while (true) {
       const { value, done } = await reader.read()
@@ -1102,15 +1199,33 @@ class AntigravityLanguageModel implements LanguageModelV3 {
         if (last?.type === "reasoning") last.text += part.delta
         else content.push({ type: "reasoning", text: part.delta })
       } else if (part.type === "tool-call") {
-        content.push({ type: "tool-call", toolCallId: part.toolCallId, toolName: part.toolName, input: part.input, providerExecuted: part.providerExecuted })
+        content.push({
+          type: "tool-call",
+          toolCallId: part.toolCallId,
+          toolName: part.toolName,
+          input: part.input,
+          providerExecuted: part.providerExecuted,
+          dynamic: part.dynamic,
+          providerMetadata: part.providerMetadata,
+        })
       } else if (part.type === "tool-result") {
-        content.push({ type: "tool-result", toolCallId: part.toolCallId, toolName: part.toolName, result: part.result, isError: part.isError })
+        content.push({
+          type: "tool-result",
+          toolCallId: part.toolCallId,
+          toolName: part.toolName,
+          result: part.result,
+          isError: part.isError,
+          dynamic: part.dynamic,
+          providerMetadata: part.providerMetadata,
+        })
+      } else if (part.type === "stream-start") {
+        warnings.push(...part.warnings)
       } else if (part.type === "finish") {
         finishReason = part.finishReason
         usage = part.usage
       } else if (part.type === "error") error = part.error
     }
     if (error) throw error
-    return { content, finishReason, usage, warnings: [] }
+    return { content, finishReason, usage, warnings }
   }
 }

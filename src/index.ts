@@ -6,6 +6,7 @@ import { titleFromMessages } from "./prompt"
 
 const PROVIDER_ID = "google-acp" as Provider.ID
 const PACKAGE = `aisdk:${PROVIDER_ID}`
+const DEFAULT_CONTEXT_WINDOW = 1_000_000
 
 function authMethod(value: unknown): AcpAuthMethod {
   const method = String(value || process.env.ANTIGRAVITY_ACP_AUTH_METHOD || "oauth-personal")
@@ -77,6 +78,8 @@ export default Plugin.define({
       debug,
       onLog: log,
     })
+    const contextSizes = new Map<string, number>()
+    const contextReloads = new Set<string>()
     const runtime = new AntigravityRuntime(ctx, client, {
       bridgeSkills: booleanOption(options.skills, true),
       bridgeTools: booleanOption(options.tools, true),
@@ -84,6 +87,13 @@ export default Plugin.define({
       extraSystemPrompt: options.systemPrompt ? String(options.systemPrompt) : undefined,
       configuredMcpServers: await configuredMcpServers(ctx),
       debug,
+      onContextSize: (modelId, size) => {
+        contextSizes.set(modelId, size)
+        if (contextReloads.has(modelId) || size === DEFAULT_CONTEXT_WINDOW) return
+        // One reload per model is enough; the transform below reads the latest size.
+        contextReloads.add(modelId)
+        void ctx.provider.reload().catch((error) => log("warn", "Could not apply observed context window", error))
+      },
     })
     client.onPermission = (request) => runtime.handlePermission(request)
 
@@ -115,7 +125,7 @@ export default Plugin.define({
       headers: {},
       body: {},
     }
-    const models = catalog.map((entry) => {
+    const buildModels = () => catalog.map((entry) => {
       const model = Model.Info.default(PROVIDER_ID, entry.id as Model.ID)
       return {
         ...model,
@@ -132,7 +142,7 @@ export default Plugin.define({
         },
         variants: entry.variants.map((variant) => ({ id: variant.id as Model.VariantID })),
         cost: [],
-        limit: { context: 1_000_000, output: 65_536 },
+        limit: { context: contextSizes.get(entry.id) ?? DEFAULT_CONTEXT_WINDOW, output: 65_536 },
         status: "active" as const,
         enabled: true,
       }
@@ -142,6 +152,7 @@ export default Plugin.define({
     const ownsModel = (modelId: string) => acpModelIds.has(modelId)
 
     await ctx.provider.transform((editor) => {
+      const models = buildModels()
       const existing = editor.get(PROVIDER_ID)
       if (!existing) {
         editor.add({ info, models })
@@ -202,6 +213,15 @@ export default Plugin.define({
       },
       { providerID: PROVIDER_ID },
     )
+    await ctx.session.hook(
+      "retry",
+      (input) => {
+        // An ACP turn is not idempotent: its tools may already have run. Let
+        // the user decide instead of silently replaying the turn.
+        input.decision = { retry: false }
+      },
+      { providerID: PROVIDER_ID },
+    )
 
     const eventAbort = new AbortController()
     void (async () => {
@@ -215,7 +235,7 @@ export default Plugin.define({
     })()
 
     await ctx.provider.reload()
-    log("debug", `Registered ${models.length} models`)
+    log("debug", `Registered ${catalog.length} models`)
 
     return async () => {
       eventAbort.abort()

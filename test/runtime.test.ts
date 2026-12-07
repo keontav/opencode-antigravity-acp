@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test"
-import { AntigravityRuntime, openCodeToolCall, sanitizeAcpToolHistory } from "../src/runtime"
+import { AntigravityRuntime, convertUsage, finishReason, openCodeToolCall, sanitizeAcpToolHistory } from "../src/runtime"
 
 function runtimeWith(client: unknown): AntigravityRuntime {
   return new AntigravityRuntime({ location: { directory: "/tmp" } } as any, client as any, {
@@ -237,6 +237,178 @@ describe("ACP tool call rendering", () => {
 
     expect(parts.filter((part) => part.type === "text-start").map((part) => part.id)).toEqual(["text_1", "text_2"])
     expect(parts.filter((part) => part.type === "text-delta").map((part) => part.id)).toEqual(["text_1", "text_2"])
+  })
+})
+
+describe("ACP usage conversion", () => {
+  it("reconstructs gross input for the ACP 1.5 shape", () => {
+    const usage = convertUsage({
+      inputTokens: 200,
+      outputTokens: 150,
+      thoughtTokens: 50,
+      cachedReadTokens: 800,
+      cachedWriteTokens: 100,
+      totalTokens: 1250,
+    })
+    expect(usage.inputTokens).toEqual({ total: 1100, noCache: 200, cacheRead: 800, cacheWrite: 100 })
+    expect(usage.outputTokens).toEqual({ total: 150, text: 100, reasoning: 50 })
+  })
+
+  it("keeps the subtractive handling for the ACP 1.4 shape", () => {
+    const usage = convertUsage({
+      inputTokens: 1000,
+      outputTokens: 150,
+      thoughtTokens: 50,
+      cachedReadTokens: 800,
+      totalTokens: 1050,
+    })
+    expect(usage.inputTokens).toEqual({ total: 1000, noCache: 200, cacheRead: 800, cacheWrite: undefined })
+  })
+
+  it("falls back to the usage_update reading when turn usage is missing", () => {
+    const usage = convertUsage(undefined, { used: 1234, size: 2_000_000 })
+    expect(usage.inputTokens).toEqual({ total: 1234, noCache: 1234, cacheRead: undefined, cacheWrite: undefined })
+    expect(usage.raw).toEqual({ used: 1234, size: 2_000_000 })
+  })
+})
+
+describe("ACP stop reasons", () => {
+  it("maps max_tokens to length unless the context window is exhausted", () => {
+    expect(finishReason("max_tokens")).toEqual({ reason: { unified: "length", raw: "max_tokens" } })
+    const full = finishReason("max_tokens", { used: 990_000, size: 1_000_000 })
+    expect(full.reason.unified).toBe("error")
+    expect(full.error).toContain("context window is exhausted")
+  })
+
+  it("does not turn max_turn_requests into length", () => {
+    expect(finishReason("max_turn_requests")).toEqual({ reason: { unified: "stop", raw: "max_turn_requests" } })
+  })
+
+  it("turns refusal into a quota error", () => {
+    const refusal = finishReason("refusal")
+    expect(refusal.reason.unified).toBe("error")
+    expect(refusal.error?.toLowerCase()).toContain("quota")
+  })
+
+  it("treats unknown reasons as a normal stop", () => {
+    expect(finishReason("something_else")).toEqual({ reason: { unified: "stop", raw: "something_else" } })
+  })
+})
+
+function fakeClient(overrides: Record<string, unknown> = {}) {
+  return {
+    isClosed: false,
+    newSession: async () => ({ sessionId: "acp", configOptions: [{ id: "model" }] }),
+    closeSession: async () => {},
+    setModel: async () => {},
+    setConfigOption: async () => {},
+    subscribe: () => () => {},
+    prompt: async () => ({ stopReason: "end_turn" }),
+    ...overrides,
+  }
+}
+
+async function runTurn(client: Record<string, unknown>, parts: any[]): Promise<void> {
+  const runtime = runtimeWith(client)
+  ;(runtime as any).contexts.set("session", { system: [], tools: [], agent: "build" })
+  await (runtime as any).runStream(
+    (part: unknown) => parts.push(part),
+    () => {},
+    "model",
+    { prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] },
+    "session",
+    "primary",
+    "build",
+    new AbortController().signal,
+    { cancelled: false, closed: false },
+  )
+}
+
+describe("ACP upstream error notices", () => {
+  it("suppresses execution error chunks and records them", () => {
+    const parts: any[] = []
+    const notices: string[] = []
+    const runtime = runtimeWith({})
+    ;(runtime as any).handleUpdate(
+      { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Agent execution error: backend blew up" } },
+      (part: unknown) => parts.push(part),
+      new Map(),
+      {
+        closeText: () => {},
+        closeReasoning: () => {},
+        startText: () => "text",
+        startReasoning: () => "reasoning",
+        setUsage: () => {},
+        noteError: (text: string) => notices.push(text),
+      },
+    )
+    expect(parts).toEqual([])
+    expect(notices).toEqual(["Agent execution error: backend blew up"])
+  })
+
+  it("recognizes backend API errors and truncates long notices", () => {
+    const notices: string[] = []
+    const runtime = runtimeWith({})
+    ;(runtime as any).handleUpdate(
+      {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: `Error 429, Message: ${"x".repeat(4_000)}, Status: RESOURCE_EXHAUSTED` },
+      },
+      () => {},
+      new Map(),
+      {
+        closeText: () => {},
+        closeReasoning: () => {},
+        startText: () => "text",
+        startReasoning: () => "reasoning",
+        setUsage: () => {},
+        noteError: (text: string) => notices.push(text),
+      },
+    )
+    expect(notices).toHaveLength(1)
+    expect(notices[0].length).toBeLessThanOrEqual(2_001)
+  })
+
+  it("surfaces a noticed error as an error part with a single error finish", async () => {
+    const parts: any[] = []
+    await runTurn(fakeClient({
+      subscribe: (_sessionId: string, callback: (update: unknown) => void) => {
+        callback({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Agent execution error: boom" } })
+        return () => {}
+      },
+      prompt: async () => ({ stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 4, totalTokens: 14 } }),
+    }), parts)
+    expect(parts.filter((part) => part.type === "text-delta")).toEqual([])
+    const finishes = parts.filter((part) => part.type === "finish")
+    expect(finishes).toHaveLength(1)
+    expect(finishes[0].finishReason.unified).toBe("error")
+    expect(parts.find((part) => part.type === "error")?.error.message).toBe("Agent execution error: boom")
+  })
+
+  it("returns exactly one error finish for a refusal and mentions quota", async () => {
+    const parts: any[] = []
+    await runTurn(fakeClient({
+      prompt: async () => ({ stopReason: "refusal", usage: { inputTokens: 10, outputTokens: 4, totalTokens: 14 } }),
+    }), parts)
+    const finishes = parts.filter((part) => part.type === "finish")
+    expect(finishes).toHaveLength(1)
+    expect(finishes[0].finishReason).toEqual({ unified: "error", raw: "refusal" })
+    const error = parts.find((part) => part.type === "error")?.error
+    expect(error?.message.toLowerCase()).toContain("quota")
+  })
+
+  it("adds the quota explanation when a terse usage notice accompanies a refusal", async () => {
+    const parts: any[] = []
+    await runTurn(fakeClient({
+      subscribe: (_sessionId: string, callback: (update: unknown) => void) => {
+        callback({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Usage Limit Reached" } })
+        return () => {}
+      },
+      prompt: async () => ({ stopReason: "refusal" }),
+    }), parts)
+    const error = parts.find((part) => part.type === "error")?.error
+    expect(error?.message.toLowerCase()).toContain("quota")
+    expect(parts.filter((part) => part.type === "finish")).toHaveLength(1)
   })
 })
 
