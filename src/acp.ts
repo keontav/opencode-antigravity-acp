@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -98,6 +98,8 @@ export interface AcpClientOptions {
   debug?: boolean
   onLog?: (level: "debug" | "warn" | "error", message: string, data?: unknown) => void
   onPermission?: (request: AcpPermissionRequest) => Promise<AcpPermissionOutcome>
+  /** 0 (default) keeps agent turns unbounded; set a positive value to cap them. */
+  promptTimeoutMs?: number
 }
 
 interface PendingRequest {
@@ -118,6 +120,19 @@ function formatErrorData(data: unknown): string {
   }
   if (!text) return ""
   return `\nACP error details: ${text.length > 4_000 ? `${text.slice(0, 4_000)}…` : text}`
+}
+
+function killProcessTree(pid: number | undefined): void {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return
+  try {
+    if (process.platform === "win32") {
+      execFile("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true }, () => {})
+    } else {
+      process.kill(-pid, "SIGKILL")
+    }
+  } catch {
+    // The process or its group is already gone.
+  }
 }
 
 function executable(file: string): boolean {
@@ -176,6 +191,7 @@ export class AcpClient {
   private readonly cwd: string
   private readonly debug: boolean
   private readonly onLog?: AcpClientOptions["onLog"]
+  private readonly promptTimeoutMs: number
   onPermission?: AcpClientOptions["onPermission"]
   private child?: ChildProcessWithoutNullStreams
   private nextId = 1
@@ -193,6 +209,7 @@ export class AcpClient {
     this.debug = Boolean(options.debug)
     this.onLog = options.onLog
     this.onPermission = options.onPermission
+    this.promptTimeoutMs = options.promptTimeoutMs ?? 0
   }
 
   get isClosed(): boolean {
@@ -227,6 +244,7 @@ export class AcpClient {
       cwd: this.cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
     })
     this.child = child
 
@@ -277,6 +295,8 @@ export class AcpClient {
           clientCapabilities: {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,
+            // Installed ACP schema (v1.5.2) has ClientCapabilities.elicitation.
+            elicitation: {},
           },
           clientInfo: { name: "opencode-antigravity-acp", version: "0.1.0" },
         },
@@ -368,6 +388,33 @@ export class AcpClient {
     return this.request<AcpSessionResult>("session/new", payload, 30_000)
   }
 
+  resumeSession(params: {
+    sessionId: string
+    cwd?: string
+    mcpServers?: AcpMcpServer[]
+    systemPromptAppend?: string
+    additionalDirectories?: string[]
+  }): Promise<AcpSessionResult> {
+    const payload: Record<string, unknown> = {
+      sessionId: params.sessionId,
+      cwd: params.cwd || this.cwd,
+      mcpServers: params.mcpServers || [],
+    }
+    if (params.additionalDirectories !== undefined) payload.additionalDirectories = params.additionalDirectories
+    if (params.systemPromptAppend) {
+      payload._meta = { antigravity: { systemPrompt: { append: params.systemPromptAppend } } }
+    }
+    // session/resume omits sessionId from its response; keep the result shape uniform.
+    return this.request<AcpSessionResult>("session/resume", payload, 30_000).then((result) => ({
+      ...result,
+      sessionId: result.sessionId || params.sessionId,
+    }))
+  }
+
+  setMode(sessionId: string, modeId: string): Promise<unknown> {
+    return this.request("session/set_mode", { sessionId, modeId }, 10_000)
+  }
+
   setModel(sessionId: string, modelId: string): Promise<unknown> {
     return this.request("session/set_model", { sessionId, modelId }, 10_000)
   }
@@ -377,7 +424,7 @@ export class AcpClient {
   }
 
   prompt(sessionId: string, prompt: unknown[], signal?: AbortSignal): Promise<AcpPromptResult> {
-    return this.request("session/prompt", { sessionId, prompt }, 0, signal)
+    return this.request("session/prompt", { sessionId, prompt }, this.promptTimeoutMs, signal)
   }
 
   cancel(sessionId: string): void {
@@ -401,13 +448,10 @@ export class AcpClient {
     } catch {
       // Ignore.
     }
+    const pid = child.pid
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL")
-        } catch {
-          // Ignore.
-        }
+        killProcessTree(pid)
         resolve()
       }, 300)
       timer.unref?.()

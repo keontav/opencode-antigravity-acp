@@ -14,7 +14,10 @@ export interface AcpDiscoveredModel {
   defaultAcpModelId: string
 }
 
-const THINKING_LEVELS = ["low", "medium", "high", "xhigh"] as const
+const THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "extra_high", "max"] as const
+const FALLBACK_THINKING_LEVELS = ["low", "medium", "high", "xhigh"] as const
+const DEFAULT_THINKING_LEVELS = ["high", "medium", "low", "xhigh", "extra_high", "max", "minimal"] as const
+const THINKING_LEVEL_PATTERN = new RegExp(`^(.*)-(${THINKING_LEVELS.join("|")})$`)
 
 export const FALLBACK_MODELS: readonly AcpDiscoveredModel[] = [
   {
@@ -22,7 +25,7 @@ export const FALLBACK_MODELS: readonly AcpDiscoveredModel[] = [
     name: "Gemini 4 Hydrogen",
     family: "gemini-4-hydrogen",
     defaultAcpModelId: "gemini-4-hydrogen-high",
-    variants: THINKING_LEVELS.map((level) => ({ id: level, acpModelId: `gemini-4-hydrogen-${level}`, thoughtLevel: level })),
+    variants: FALLBACK_THINKING_LEVELS.map((level) => ({ id: level, acpModelId: `gemini-4-hydrogen-${level}`, thoughtLevel: level })),
   },
   {
     id: "gemini-3.8-flash",
@@ -50,10 +53,15 @@ function availableModels(session: AcpSessionResult): AvailableModel[] {
   })
 }
 
+function thinkingLevelRank(level: string): number {
+  const index = (THINKING_LEVELS as readonly string[]).indexOf(level)
+  return index === -1 ? THINKING_LEVELS.length : index
+}
+
 function defaultModel(base: string, variants: AcpModelVariant[], available: Set<string>, current?: string): string {
   if (current === base || variants.some((variant) => variant.acpModelId === current)) return current || base
   if (available.has(base)) return base
-  for (const level of ["high", "medium", "low", "xhigh"]) {
+  for (const level of DEFAULT_THINKING_LEVELS) {
     const variant = variants.find((item) => item.id === level)
     if (variant) return variant.acpModelId
   }
@@ -107,7 +115,7 @@ export function buildModelCatalog(session?: AcpSessionResult): AcpDiscoveredMode
     const groups = new Map<string, AvailableModel[]>()
     const standalone: AvailableModel[] = []
     for (const model of available) {
-      const match = /^(.*)-(low|medium|high|xhigh)$/.exec(model.id)
+      const match = THINKING_LEVEL_PATTERN.exec(model.id)
       if (!match) {
         standalone.push(model)
         continue
@@ -123,7 +131,7 @@ export function buildModelCatalog(session?: AcpSessionResult): AcpDiscoveredMode
           const thoughtLevel = model.id.slice(base.length + 1)
           return { id: thoughtLevel, acpModelId: model.id, thoughtLevel }
         })
-        .sort((a, b) => THINKING_LEVELS.indexOf(a.id as typeof THINKING_LEVELS[number]) - THINKING_LEVELS.indexOf(b.id as typeof THINKING_LEVELS[number]))
+        .sort((a, b) => thinkingLevelRank(a.id) - thinkingLevelRank(b.id))
       catalog.push({
         id: base,
         name: cleanName(models[0]?.name, base),
@@ -171,6 +179,9 @@ export function resolveAcpModelTarget(
   if (variant) {
     const selected = model.variants.find((item) => item.id === variant)
     if (selected) return { acpModelId: selected.acpModelId, thoughtLevel: selected.thoughtLevel }
+    if ((THINKING_LEVELS as readonly string[]).includes(variant)) {
+      return { acpModelId: `${model.id}-${variant}`, thoughtLevel: variant }
+    }
   }
   return {
     acpModelId: model.defaultAcpModelId,
