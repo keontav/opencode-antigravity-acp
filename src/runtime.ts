@@ -52,6 +52,8 @@ interface AcpToolStreamState {
   name: string
   title?: string
   kind?: string
+  sourceName?: string
+  mcp?: { server?: string; tool?: string }
   emitted: boolean
   completed: boolean
   input?: unknown
@@ -71,21 +73,30 @@ const EXEC_COMMAND_KEYS = ["CommandLine", "command_line", "command"]
 const EXEC_CWD_KEYS = ["Cwd", "cwd", "working_dir", "workingDir", "Workdir", "workdir"]
 
 const ACP_METADATA = { "google-acp": { acp: true } }
-const ACP_NATIVE_TOOL_NAMES = new Set(["read", "write", "edit", "shell", "glob", "grep", "webfetch", "websearch"])
 
-function isAcpHostedTool(part: any): boolean {
-  if (part?.providerExecuted !== true) return false
+function isAcpToolPart(part: any): boolean {
+  if (part?.type !== "tool-call" && part?.type !== "tool-result") return false
   if (part.providerMetadata?.["google-acp"]) return true
-  const name = String(part.name ?? "")
-  return name.startsWith("acp_") || ACP_NATIVE_TOOL_NAMES.has(name)
+  if (part.native?.acp === true) return true
+  return typeof part.name === "string" && part.name.startsWith("acp_")
+}
+
+function isAcpMediaPart(part: any): boolean {
+  const source = part?.media?.source
+  return part?.type === "media" && source?.type === "ref" && source.provider === "google-acp"
 }
 
 function summarizeToolResult(part: any): string {
   const result = part?.result
   const value = result && typeof result === "object" && "value" in result ? result.value : result
-  const text = Array.isArray(value)
-    ? value.map((item: any) => item?.type === "text" ? String(item.text ?? "") : `[file ${item?.mime ?? ""}]`).join("\n")
-    : typeof value === "string" ? value : safeJson(value)
+  let text: string
+  if (Array.isArray(value)) {
+    text = value.map((item: any) => item?.type === "text" ? String(item.text ?? "") : `[file ${item?.mime ?? ""}]`).join("\n")
+  } else if (value && typeof value === "object" && typeof value.text === "string") {
+    text = value.text
+  } else {
+    text = typeof value === "string" ? value : safeJson(value)
+  }
   return text.length > 6_000 ? `${text.slice(0, 6_000)}\n[output truncated]` : text
 }
 
@@ -96,11 +107,28 @@ function summarizeToolResult(part: any): string {
 export function sanitizeAcpToolHistory(messages: any[]): void {
   for (let i = 0; i < messages.length; i++) {
     const message = messages[i]
-    if (message?.role !== "assistant" || !Array.isArray(message.content)) continue
+    if (!Array.isArray(message?.content)) continue
     let changed = false
     const content: any[] = []
     for (const part of message.content) {
-      if (!isAcpHostedTool(part)) {
+      if (part?.type === "effort") {
+        changed = true
+        continue
+      }
+      if (part?.type === "compaction") {
+        changed = true
+        const text = typeof part.text === "string" && part.text.trim()
+          ? part.text
+          : "[Antigravity context compaction summary unavailable]"
+        content.push({ type: "text", text })
+        continue
+      }
+      if (isAcpMediaPart(part)) {
+        changed = true
+        content.push({ type: "text", text: `[Antigravity media reference: ${part.media.source.id || "unknown"}]` })
+        continue
+      }
+      if (!isAcpToolPart(part)) {
         content.push(part)
         continue
       }
@@ -153,16 +181,22 @@ function hasToolInput(value: unknown): boolean {
 }
 
 function updateOutput(update: AcpSessionUpdate): unknown {
-  if (update.rawOutput !== undefined) return update.rawOutput
-  if (Array.isArray(update.content)) {
-    const text = update.content.map((part: any) => {
+  if (update.rawOutput !== undefined && update.rawOutput !== null) return update.rawOutput
+  const content = update.content
+  if (Array.isArray(content)) {
+    const text = content.map((part: any) => {
       if (typeof part === "string") return part
       if (part?.type === "text" && typeof part.text === "string") return part.text
+      if (part?.type === "content" && typeof part.content?.text === "string") return part.content.text
       return safeJson(part)
     }).filter(Boolean).join("\n")
     if (text) return text
+  } else if (content && typeof content === "object") {
+    const block = content as { type?: string; text?: string; content?: { text?: string } }
+    if (typeof block.text === "string" && block.text) return block.text
+    if (typeof block.content?.text === "string" && block.content.text) return block.content.text
   }
-  return update.title || ""
+  return undefined
 }
 
 function sanitizeToolName(name: string): string {
@@ -208,8 +242,22 @@ function listArg(args: ToolArgs | undefined, keys: readonly string[]): unknown[]
 
 function acpToolName(update: { title?: string; name?: string }): string {
   const title = typeof update.title === "string" ? update.title.trim() : ""
-  const match = /^(?:Running|Run)\s+(.+?)(?:\?)?$/.exec(title)
+  const match = /^(?:Running|Run|Loading|Load|Reading|Read|Writing|Write|Editing|Edit|Searching|Search|Fetching|Fetch|Calling|Call)\s+(.+?)(?:\?)?$/.exec(title)
   return match?.[1] || String(update.name || "").trim()
+}
+
+function acpMcpMeta(update: AcpSessionUpdate): { server?: string; tool?: string } | undefined {
+  const mcp = (update as any)._meta?.mcp
+  if (!mcp || typeof mcp !== "object") return undefined
+  const tool = typeof mcp.tool === "string" ? mcp.tool.trim() : ""
+  const server = typeof mcp.server === "string" ? mcp.server.trim() : ""
+  if (!tool && !server) return undefined
+  return { ...(tool ? { tool } : {}), ...(server ? { server } : {}) }
+}
+
+function mcpInput(value: unknown): ToolArgs {
+  const args = asRecord(value)
+  return asRecord(args?.arguments) ?? args ?? {}
 }
 
 function readInput(path: string, args: ToolArgs | undefined): ToolArgs {
@@ -244,12 +292,18 @@ function editInput(path: string, args: ToolArgs | undefined): ToolArgs | undefin
 /**
  * Maps Antigravity's built-in ACP tools onto the tool names and argument
  * shapes native OpenCode models use, so the timeline reads like a native turn.
- * Unknown and MCP tools keep an `acp_` name and pass their arguments through.
+ * MCP tool calls use their own tool name and unwrapped arguments; other
+ * unknown tools keep an `acp_` name and pass their arguments through.
  */
-export function openCodeToolCall(update: { title?: string; name?: string; kind?: string; rawInput?: unknown }): { name: string; input: ToolArgs } {
+export function openCodeToolCall(update: { title?: string; name?: string; kind?: string; rawInput?: unknown; mcp?: { server?: string; tool?: string } }): { name: string; input: ToolArgs } {
+  const mcpTool = typeof update.mcp?.tool === "string" ? update.mcp.tool.trim() : ""
+  if (mcpTool) return { name: sanitizeToolName(mcpTool), input: mcpInput(update.rawInput) }
   const args = asRecord(update.rawInput)
   const kind = String(update.kind || "").toLowerCase()
   const rawName = acpToolName(update).toLowerCase()
+  if (rawName === "skill" || rawName === "skills_list" || rawName.startsWith("oc_")) {
+    return { name: sanitizeToolName(rawName), input: mcpInput(update.rawInput) }
+  }
   const filePath = stringArg(args, FILE_PATH_KEYS)
   const directory = stringArg(args, DIRECTORY_PATH_KEYS)
   const query = stringArg(args, QUERY_KEYS)
@@ -794,12 +848,14 @@ export class AntigravityRuntime {
       for (const [callId, tool] of tools) {
         if (!tool.emitted || tool.completed) continue
         tool.completed = true
+        closeText()
+        closeReasoning()
         emit({
           type: "tool-result",
           toolCallId: callId,
           toolName: tool.name,
-          result: { text: signal.aborted ? "Tool call cancelled." : "Tool call ended before completion." },
-          isError: !signal.aborted,
+          result: signal.aborted ? "Tool call cancelled." : "Tool call ended before completion.",
+          isError: true,
           dynamic: true,
           providerMetadata: ACP_METADATA,
         })
@@ -915,27 +971,41 @@ export class AntigravityRuntime {
     const callId = String(update.toolCallId || `acp_${Date.now()}_${Math.random().toString(36).slice(2)}`)
     let tool = tools.get(callId)
     if (!tool) {
-      const meta = (update as any)._meta?.mcp as { tool?: string; server?: string } | undefined
+      const meta = acpMcpMeta(update)
       const original = String(update.name || update.title || update.kind || meta?.tool || "tool")
       tool = {
         name: sanitizeToolName(original.startsWith("acp_") ? original : `acp_${original}`),
         title: typeof update.title === "string" ? update.title : undefined,
         kind: typeof update.kind === "string" ? update.kind : undefined,
+        sourceName: typeof update.name === "string" ? update.name : undefined,
+        mcp: meta,
         emitted: false,
         completed: false,
       }
       tools.set(callId, tool)
+    } else {
+      const meta = acpMcpMeta(update)
+      if (meta) tool.mcp = meta
+      if (typeof update.title === "string") tool.title = update.title
+      if (typeof update.kind === "string") tool.kind = update.kind
+      if (typeof update.name === "string") tool.sourceName = update.name
     }
     const incomingInput = update.rawInput !== undefined ? update.rawInput : (update as any).args
     if (incomingInput !== undefined) tool.input = incomingInput
-    if (update.rawOutput !== undefined || update.content !== undefined || update.status) tool.output = updateOutput(update)
+    const output = updateOutput(update)
+    if (output !== undefined) tool.output = output
     const status = String(update.status || "").toLowerCase()
-    const terminal = status === "completed" || status === "failed" || status === "error"
+    const terminal = status === "completed" || status === "failed" || status === "error" || status === "cancelled" || status === "canceled"
+    const failed = status === "failed" || status === "error" || status === "cancelled" || status === "canceled"
     if (!tool.emitted && (hasToolInput(tool.input) || terminal)) {
+      io.closeText()
+      io.closeReasoning()
       const call = openCodeToolCall({
         title: tool.title ?? update.title,
+        name: tool.sourceName ?? update.name,
         kind: tool.kind ?? update.kind,
         rawInput: tool.input,
+        mcp: tool.mcp,
       })
       tool.name = call.name
       const input = toolInputJson(call.input)
@@ -947,12 +1017,14 @@ export class AntigravityRuntime {
     }
     if (tool.emitted && !tool.completed && terminal) {
       tool.completed = true
+      io.closeText()
+      io.closeReasoning()
       emit({
         type: "tool-result",
         toolCallId: callId,
         toolName: tool.name,
-        result: { text: compactToolOutput(tool.output ?? "") },
-        isError: status === "failed" || status === "error",
+        result: compactToolOutput(tool.output !== undefined ? tool.output : (tool.title ?? "")),
+        isError: failed,
         dynamic: true,
         providerMetadata: ACP_METADATA,
       })
