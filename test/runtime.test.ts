@@ -1,13 +1,19 @@
 import { describe, expect, it } from "bun:test"
 import { AntigravityRuntime, convertUsage, finishReason, openCodeToolCall, permissionAction, permissionResources, sanitizeAcpToolHistory } from "../src/runtime"
 import { OpenCodeMcpBridge } from "../src/mcp"
-import { booleanOption } from "../src/index"
+import { booleanOption, modeOption } from "../src/index"
 
-function runtimeWith(client: unknown, ctx: Record<string, unknown> = {}): AntigravityRuntime {
+function runtimeWith(
+  client: unknown,
+  ctx: Record<string, unknown> = {},
+  mode: "default" | "auto_edit" | "yolo" = "default",
+  autoApprove = false,
+): AntigravityRuntime {
   return new AntigravityRuntime({ location: { directory: "/tmp" }, ...ctx } as any, client as any, {
     bridgeSkills: false,
     bridgeTools: false,
-    autoApprove: false,
+    autoApprove,
+    mode,
     configuredMcpServers: [],
   })
 }
@@ -460,6 +466,42 @@ describe("ACP model application", () => {
     await (runtime as any).applyModel("acp", "gemini-4-hydrogen-xhigh", state)
     expect(calls).toEqual(["model:gemini-4-hydrogen", "thought_level:xhigh"])
   })
+
+  it("closes a new ACP session when the model cannot be applied", async () => {
+    const closed: string[] = []
+    const client = {
+      isClosed: false,
+      newSession: async () => ({ sessionId: "acp-new", configOptions: [{ id: "model" }] }),
+      closeSession: async (sessionId: string) => { closed.push(sessionId) },
+      setModel: async () => { throw new Error("backend unavailable") },
+      setConfigOption: async () => {},
+    }
+    const runtime = runtimeWith(client)
+    ;(runtime as any).contexts.set("session", { system: [], tools: [], agent: "build" })
+    await expect((runtime as any).ensureSession({
+      sessionId: "session", kind: "primary", modelId: "model", agent: "build", prompt: [],
+    })).rejects.toThrow("backend unavailable")
+    expect(closed).toEqual(["acp-new"])
+    expect((runtime as any).sessions.size).toBe(0)
+  })
+
+  it("refreshes the model catalog from a session that exposes models", async () => {
+    const client = {
+      isClosed: false,
+      newSession: async () => ({
+        sessionId: "acp-new",
+        configOptions: [{ id: "model", options: [{ value: "gemini-live" }] }],
+        models: { availableModels: [{ modelId: "gemini-live" }] },
+      }),
+      closeSession: async () => {},
+      setModel: async () => {},
+      setConfigOption: async () => {},
+    }
+    const runtime = runtimeWith(client)
+    ;(runtime as any).contexts.set("session", { system: [], tools: [], agent: "build" })
+    await (runtime as any).ensureSession({ sessionId: "session", kind: "primary", modelId: "gemini-live", agent: "build", prompt: [] })
+    expect((runtime as any).modelCatalog.some((model: any) => model.id === "gemini-live")).toBe(true)
+  })
 })
 
 describe("ACP mode changes", () => {
@@ -502,6 +544,56 @@ describe("ACP mode changes", () => {
     const again = await (runtime as any).ensureSession({ sessionId: "session", kind: "primary", modelId: "model", agent: "build", prompt: [] })
     expect(again.fresh).toBe(false)
     expect(created).toBe(1)
+  })
+
+  it("applies the configured ACP mode after creating a session", async () => {
+    const modes: Array<[string, string]> = []
+    const client = {
+      isClosed: false,
+      newSession: async () => ({ sessionId: "acp-new", configOptions: [{ id: "model" }] }),
+      closeSession: async () => {},
+      setModel: async () => {},
+      setConfigOption: async () => {},
+      setMode: async (sessionId: string, mode: string) => { modes.push([sessionId, mode]) },
+    }
+    const runtime = runtimeWith(client, {}, "auto_edit")
+    ;(runtime as any).contexts.set("session", { system: [], tools: [], agent: "build" })
+    await (runtime as any).ensureSession({ sessionId: "session", kind: "primary", modelId: "model", agent: "build", prompt: [] })
+    expect(modes).toEqual([["acp-new", "auto_edit"]])
+  })
+
+  it("applies the configured ACP mode after resuming a session", async () => {
+    const { storage } = storageStub({
+      "antigravity-acp.session.session": { acpSessionId: "acp-old", modelId: "model", agent: "build", cwd: "/tmp" },
+    })
+    const modes: Array<[string, string]> = []
+    const client = {
+      isClosed: false,
+      resumeSession: async (params: any) => ({ sessionId: params.sessionId, configOptions: [{ id: "model" }] }),
+      closeSession: async () => {},
+      setModel: async () => {},
+      setConfigOption: async () => {},
+      setMode: async (sessionId: string, mode: string) => { modes.push([sessionId, mode]) },
+    }
+    const runtime = runtimeWith(client, { storage }, "yolo")
+    ;(runtime as any).contexts.set("session", { system: [], tools: [], agent: "build" })
+    await (runtime as any).ensureSession({ sessionId: "session", kind: "primary", modelId: "model", agent: "build", prompt: [] })
+    expect(modes).toEqual([["acp-old", "yolo"]])
+  })
+
+  it("keeps running when the server rejects the mode", async () => {
+    const client = {
+      isClosed: false,
+      newSession: async () => ({ sessionId: "acp-new", configOptions: [{ id: "model" }] }),
+      closeSession: async () => {},
+      setModel: async () => {},
+      setConfigOption: async () => {},
+      setMode: async () => { throw new Error("unknown mode") },
+    }
+    const runtime = runtimeWith(client, {}, "yolo")
+    ;(runtime as any).contexts.set("session", { system: [], tools: [], agent: "build" })
+    const prepared = await (runtime as any).ensureSession({ sessionId: "session", kind: "primary", modelId: "model", agent: "build", prompt: [] })
+    expect(prepared.state.acpSessionId).toBe("acp-new")
   })
 })
 
@@ -936,14 +1028,36 @@ describe("ACP compaction handoff", () => {
     }
   }
 
-  it("invalidates the primary ACP session after a successful compaction", async () => {
+  it("marks the primary ACP session after a successful compaction without closing it", async () => {
     const closed: string[] = []
     const runtime = runtimeWith(fakeClient({ closeSession: async (sessionId: string) => { closed.push(sessionId) } }))
     ;(runtime as any).contexts.set("session", { system: [], tools: [], agent: "build" })
     ;(runtime as any).sessions.set("session", primaryState())
     await streamTurn(runtime, "compaction", { prompt: [user("summarize")] })
+    expect(closed).not.toContain("acp-primary")
+    const state = (runtime as any).sessions.get("session")
+    expect(state.acpSessionId).toBe("acp-primary")
+    expect(state.compactionPending).toBe(true)
+  })
+
+  it("recreates the primary ACP session on the next turn after a compaction", async () => {
+    const closed: string[] = []
+    let created = 0
+    const client = fakeClient({
+      newSession: async () => ({ sessionId: `acp-${++created}`, configOptions: [{ id: "model" }] }),
+      closeSession: async (sessionId: string) => { closed.push(sessionId) },
+    })
+    const runtime = runtimeWith(client)
+    ;(runtime as any).contexts.set("session", { system: [], tools: [], agent: "build" })
+    ;(runtime as any).sessions.set("session", primaryState())
+    await streamTurn(runtime, "compaction", { prompt: [user("summarize")] })
+
+    const prepared = await (runtime as any).ensureSession({
+      sessionId: "session", kind: "primary", modelId: "model", agent: "build", prompt: [user("after compaction")],
+    })
+    expect(prepared.fresh).toBe(true)
     expect(closed).toContain("acp-primary")
-    expect((runtime as any).sessions.has("session")).toBe(false)
+    expect((runtime as any).sessions.get("session").acpSessionId).not.toBe("acp-primary")
   })
 
   it("keeps the primary session when compaction fails", async () => {
@@ -1060,6 +1174,119 @@ describe("ACP permission mapping", () => {
     expect(outcome).toEqual({ outcome: "selected", optionId: "allow" })
     expect(asserted).toBe(0)
   })
+
+  function questionRuntime(result: unknown, autoApprove = false) {
+    const executed: any[] = []
+    const runtime = runtimeWith({}, {
+      tool: {
+        list: async () => [{
+          id: "question", name: "question", description: "", input: {},
+          execute: async (input: any, context: any) => {
+            executed.push({ input, context })
+            return result
+          },
+        }],
+      },
+      permission: { assert: async () => {} },
+    }, "default", autoApprove)
+    ;(runtime as any).contexts.set("session", { system: [], tools: [], agent: "build" })
+    ;(runtime as any).sessions.set("session", {
+      key: "session", openCodeSessionId: "session", acpSessionId: "acp",
+      canSetModel: true, ephemeral: false, turns: 1,
+    })
+    return { runtime, executed }
+  }
+
+  const askQuestion = {
+    sessionId: "acp",
+    toolCall: { toolCallId: "interaction_1234", title: "Which option?", rawInput: {} },
+    options: [
+      { optionId: "ship", name: "Ship it", kind: "allow_once" },
+      { optionId: "hold", name: "Hold", kind: "reject_once" },
+    ],
+  }
+
+  it("bridges an ask_question interaction to the OpenCode question tool", async () => {
+    const { runtime, executed } = questionRuntime({ output: { answers: [["Ship it"]] } })
+    const outcome = await runtime.handlePermission(askQuestion)
+    expect(outcome).toEqual({ outcome: "selected", optionId: "ship" })
+    expect(executed).toHaveLength(1)
+    expect(executed[0].input).toEqual({
+      questions: [{
+        header: "Question",
+        question: "Which option?",
+        options: [
+          { label: "Ship it", description: "" },
+          { label: "Hold", description: "" },
+        ],
+      }],
+    })
+    expect(executed[0].context.sessionID).toBe("session")
+    expect(executed[0].context.agent).toBe("build")
+  })
+
+  it("parses the question tool's answer text when output is absent", async () => {
+    const { runtime } = questionRuntime({
+      content: "User has answered your questions: \"Which option?\"=\"Hold\". You can now continue with the user's answers in mind.",
+    })
+    const outcome = await runtime.handlePermission(askQuestion)
+    expect(outcome).toEqual({ outcome: "selected", optionId: "hold" })
+  })
+
+  it("cancels an ask_question interaction that is unanswered", async () => {
+    const { runtime } = questionRuntime({
+      content: "User has answered your questions: \"Which option?\"=\"Unanswered\". You can now continue with the user's answers in mind.",
+    })
+    expect(await runtime.handlePermission(askQuestion)).toEqual({ outcome: "cancelled" })
+  })
+
+  it("does not auto-answer an interaction when the question tool is missing", async () => {
+    const runtime = runtimeWith({}, { tool: { list: async () => [] } }, "default", true)
+    ;(runtime as any).contexts.set("session", { system: [], tools: [], agent: "build" })
+    ;(runtime as any).sessions.set("session", {
+      key: "session", openCodeSessionId: "session", acpSessionId: "acp",
+      canSetModel: true, ephemeral: false, turns: 1,
+    })
+    expect(await runtime.handlePermission(askQuestion)).toEqual({ outcome: "cancelled" })
+  })
+})
+
+describe("runtime disposal", () => {
+  async function waitingStream(runtime: AntigravityRuntime) {
+    ;(runtime as any).withSessionLock = () => new Promise(() => {})
+    await runtime.stream("model", {
+      headers: { "x-opencode-session-id": "session" },
+      prompt: [user("hi")],
+    } as any)
+    return [...(runtime as any).activeStreams][0] as { abort?: () => void }
+  }
+
+  it("aborts streams still waiting on the session lock when disposed", async () => {
+    const runtime = runtimeWith(fakeClient())
+    const control = await waitingStream(runtime)
+    let aborted = 0
+    control.abort = () => { aborted++ }
+    await runtime.dispose()
+    expect(aborted).toBe(1)
+  })
+
+  it("aborts streams for a forgotten session", async () => {
+    const runtime = runtimeWith(fakeClient())
+    const control = await waitingStream(runtime)
+    let aborted = 0
+    control.abort = () => { aborted++ }
+    await runtime.forgetSession("session")
+    expect(aborted).toBe(1)
+  })
+
+  it("rejects new turns after disposal", async () => {
+    const runtime = runtimeWith(fakeClient())
+    await runtime.dispose()
+    await expect((runtime as any).ensureSession({
+      sessionId: "session", kind: "primary", modelId: "model", agent: "build", prompt: [],
+    })).rejects.toThrow(/disposed/)
+    await expect(runtime.stream("model", { prompt: [user("hi")] } as any)).rejects.toThrow(/disposed/)
+  })
 })
 
 describe("structured generate requests", () => {
@@ -1104,5 +1331,13 @@ describe("plugin option parsing", () => {
     expect(booleanOption("   ", false)).toBe(false)
     expect(booleanOption("true", false)).toBe(true)
     expect(booleanOption("off", false)).toBe(false)
+  })
+
+  it("defaults the ACP mode from autoApprove and accepts the known modes", () => {
+    expect(modeOption(undefined, false)).toBe("default")
+    expect(modeOption(undefined, true)).toBe("yolo")
+    expect(modeOption("default", true)).toBe("default")
+    expect(modeOption("auto_edit", false)).toBe("auto_edit")
+    expect(modeOption("yolo", false)).toBe("yolo")
   })
 })

@@ -1,7 +1,7 @@
 import { Model, Plugin, Provider } from "@opencode/plugin"
 import { AcpClient, resolveAcpBinary, type AcpAuthMethod, type AcpMcpServer } from "./acp"
 import { FALLBACK_MODELS, type AcpDiscoveredModel } from "./models"
-import { AntigravityRuntime, sanitizeAcpToolHistory } from "./runtime"
+import { AntigravityRuntime, sanitizeAcpToolHistory, type AcpMode } from "./runtime"
 import { cleanupAttachments, titleFromMessages } from "./prompt"
 
 const PROVIDER_ID = "google-acp" as Provider.ID
@@ -20,6 +20,12 @@ export function booleanOption(value: unknown, fallback: boolean): boolean {
   const text = String(value).trim()
   if (!text) return fallback
   return !/^(false|0|no|off)$/i.test(text)
+}
+
+export function modeOption(value: unknown, autoApprove: boolean): AcpMode {
+  const mode = String(value ?? process.env.ANTIGRAVITY_ACP_MODE ?? "").trim() || (autoApprove ? "yolo" : "default")
+  if (mode === "default" || mode === "auto_edit" || mode === "yolo") return mode
+  throw new Error(`Unknown ANTIGRAVITY_ACP_MODE: ${mode}`)
 }
 
 function numberOption(value: unknown): number | undefined {
@@ -89,10 +95,12 @@ export default Plugin.define({
     })
     const contextSizes = new Map<string, number>()
     const contextReloads = new Set<string>()
+    const autoApprove = booleanOption(options.autoApprove ?? process.env.ANTIGRAVITY_ACP_AUTO_APPROVE, false)
     const runtime = new AntigravityRuntime(ctx, client, {
       bridgeSkills: booleanOption(options.skills, true),
       bridgeTools: booleanOption(options.tools, true),
-      autoApprove: booleanOption(options.autoApprove ?? process.env.ANTIGRAVITY_ACP_AUTO_APPROVE, false),
+      autoApprove,
+      mode: modeOption(options.mode, autoApprove),
       extraSystemPrompt: options.systemPrompt ? String(options.systemPrompt) : undefined,
       configuredMcpServers: await configuredMcpServers(ctx),
       debug,

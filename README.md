@@ -44,6 +44,12 @@ opencode run --model 'google-acp/gemini-3.8-flash#high' "Hello"
 
 The plugin discovers models and variants from ACP. Without an explicit variant, it uses the server's default.
 
+## Sessions and attachments
+
+ACP sessions are resumed when OpenCode continues a stored conversation and the prompt history still matches; otherwise a new session is created with a text handoff. Switching between the plan and build agents recreates the ACP session, because ACP fixes the agent prompt when the session is created.
+
+PDF and text attachments are supported. PDFs are sent as local resource links and text files are inlined into the prompt.
+
 ## Authentication
 
 Auth methods:
@@ -87,10 +93,12 @@ Enabled servers from `mcp.servers` are passed into ACP sessions. Local stdio ser
 | `skills` | `true` | Expose OpenCode skills over MCP |
 | `tools` | `true` | Bridge OpenCode and plugin tools |
 | `autoApprove` | `false` | Auto-approve permission checks |
+| `mode` | `yolo` with `autoApprove`, else `default` | ACP session mode: `default`, `auto_edit`, or `yolo` |
+| `promptTimeoutMs` | `0` (no limit) | Cap on a single ACP prompt in milliseconds |
 | `systemPrompt` | none | Extra ACP system prompt text |
 | `debug` | `false` | Log ACP stderr and lifecycle events |
 
-Environment overrides: `ANTIGRAVITY_ACP_BIN`, `AGY_ACP_BIN`, `ANTIGRAVITY_ACP_AUTH_METHOD`, `ANTIGRAVITY_ACP_AUTO_APPROVE`, and `ANTIGRAVITY_ACP_DEBUG`.
+Environment overrides: `ANTIGRAVITY_ACP_BIN`, `AGY_ACP_BIN`, `ANTIGRAVITY_ACP_AUTH_METHOD`, `ANTIGRAVITY_ACP_AUTO_APPROVE`, `ANTIGRAVITY_ACP_MODE`, `ANTIGRAVITY_ACP_PROMPT_TIMEOUT_MS`, and `ANTIGRAVITY_ACP_DEBUG`.
 
 ## Development
 

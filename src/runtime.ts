@@ -9,7 +9,7 @@ import type {
   LanguageModelV3StreamPart,
   LanguageModelV3Usage,
 } from "@ai-sdk/provider"
-import { AcpClient, type AcpMcpServer, type AcpPermissionOutcome, type AcpPermissionRequest, type AcpPromptResult, type AcpSessionUpdate, type AcpUsage } from "./acp"
+import { AcpClient, type AcpMcpServer, type AcpPermissionOutcome, type AcpPermissionRequest, type AcpPromptResult, type AcpSessionResult, type AcpSessionUpdate, type AcpUsage } from "./acp"
 import { buildModelCatalog, FALLBACK_MODELS, resolveAcpModelTarget, type AcpDiscoveredModel } from "./models"
 import { OpenCodeMcpBridge, type OpenCodeToolSpec, type SkillInfo } from "./mcp"
 import {
@@ -23,10 +23,13 @@ import {
   promptHistory,
 } from "./prompt"
 
+export type AcpMode = "default" | "auto_edit" | "yolo"
+
 export interface RuntimeConfig {
   bridgeSkills: boolean
   bridgeTools: boolean
   autoApprove: boolean
+  mode: AcpMode
   extraSystemPrompt?: string
   configuredMcpServers: AcpMcpServer[]
   debug?: boolean
@@ -58,6 +61,8 @@ interface SessionState {
   historyHash?: string
   /** Digest of the assistant content streamed for those messages. */
   responseHash?: string
+  /** A compaction finished; recreate before the next primary turn. */
+  compactionPending?: boolean
 }
 
 interface PersistedSession {
@@ -80,7 +85,9 @@ interface HistoryMarker {
 interface StreamControl {
   cancelled: boolean
   closed: boolean
+  openCodeSessionId?: string
   cancel?: () => void
+  abort?: () => void
 }
 
 interface AcpToolStreamState {
@@ -644,6 +651,51 @@ export function finishReason(raw?: string, usage?: { used?: number; size?: numbe
   }
 }
 
+const ANSWER_PREFIX = "User has answered your questions: "
+const ANSWER_SUFFIX = ". You can now continue with the user's answers in mind."
+
+function dequote(value: string): string {
+  return value.replace(/\\"/g, '"').replace(/^"/, "").replace(/"$/, "")
+}
+
+/** Reads the answer to one question from OpenCode's question-tool result text. */
+function parseQuestionToolAnswer(text: string, question: string): string | undefined {
+  const value = text.trim()
+  if (!value.startsWith(ANSWER_PREFIX) || !value.endsWith(ANSWER_SUFFIX)) return undefined
+  const body = value.slice(ANSWER_PREFIX.length, value.length - ANSWER_SUFFIX.length)
+  const exact = `"${question}"="`
+  let start: number | undefined
+  if (body.startsWith(exact)) start = exact.length
+  else {
+    const marker = body.indexOf('="')
+    if (marker >= 0 && dequote(body.slice(0, marker + 1)) === question) start = marker + 2
+  }
+  if (start === undefined || !body.endsWith('"') || body.length - 1 < start) return undefined
+  const answer = body.slice(start, body.length - 1)
+  return answer && answer !== "Unanswered" ? answer : undefined
+}
+
+function questionToolAnswer(result: { output?: unknown; content?: unknown }, question: string): string | undefined {
+  const output = result?.output
+  if (output && typeof output === "object" && Array.isArray((output as { answers?: unknown }).answers)) {
+    const first = (output as { answers: unknown[] }).answers[0]
+    const label = Array.isArray(first) ? first.find((item) => typeof item === "string" && item.trim()) : first
+    if (typeof label === "string" && label.trim()) return label.trim()
+  }
+  const content = result?.content
+  const text = typeof content === "string"
+    ? content
+    : Array.isArray(content)
+      ? content.map((part: any) => part?.type === "text" ? String(part.text ?? "") : "").join("\n")
+      : ""
+  return parseQuestionToolAnswer(text, question)
+}
+
+function exposesModelCatalog(session: AcpSessionResult): boolean {
+  if (session.models?.availableModels?.length) return true
+  return Boolean(session.configOptions?.find((option) => option.id === "model")?.options?.length)
+}
+
 const ERROR_NOTICE_PATTERNS: readonly RegExp[] = [
   /^Agent execution error\b/i,
   /^Usage Limit Reached\b/i,
@@ -678,6 +730,7 @@ export class AntigravityRuntime {
   private readonly contextSizes = new Map<string, number>()
   private readonly signatureDirty = new Set<string>()
   private modelCatalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS
+  private disposed = false
 
   constructor(ctx: Context, client: AcpClient, config: RuntimeConfig) {
     this.ctx = ctx
@@ -845,6 +898,12 @@ export class AntigravityRuntime {
   }
 
   async handlePermission(request: AcpPermissionRequest): Promise<AcpPermissionOutcome> {
+    const tool = request.toolCall
+    // Antigravity sends ask_question as a fake permission with an
+    // `interaction_` tool call. Bridge it to OpenCode's question tool before
+    // auto-approval could answer it with an arbitrary option.
+    if (String(tool?.toolCallId || "").startsWith("interaction_")) return this.askQuestion(request)
+
     const options = request.options || []
     const allowOnce = options.find((option) => option.kind === "allow_once" || option.optionId === "allow_once")
       || options.find((option) => option.kind === "allow" || option.optionId === "allow")
@@ -854,7 +913,6 @@ export class AntigravityRuntime {
       || options.find((option) => option.kind === "reject_always" || option.optionId === "reject_always")
       || options.find((option) => option.kind === "deny" || option.optionId === "deny")
 
-    const tool = request.toolCall
     const meta = tool?._meta?.mcp as { server?: string; tool?: string } | undefined
     const ownMcp = meta?.server === "opencode-acp" || meta?.tool === "skill" || meta?.tool === "skills_list" || String(tool?.name || "").startsWith("oc_")
     if (ownMcp || this.config.autoApprove) {
@@ -883,16 +941,55 @@ export class AntigravityRuntime {
     }
   }
 
-  /** Drop the primary ACP session so the next turn starts from the compacted prompt. */
-  private async invalidatePrimarySession(sessionId: string): Promise<void> {
+  private async askQuestion(request: AcpPermissionRequest): Promise<AcpPermissionOutcome> {
+    const state = [...this.sessions.values()].find((item) => item.acpSessionId === request.sessionId)
+    const context = state ? this.contexts.get(state.openCodeSessionId) : undefined
+    if (!state || !context) return { outcome: "cancelled" }
+    const question = String(request.toolCall?.title || "").trim() || "Question"
+    const options = request.options || []
+    try {
+      const tools = await this.ctx.tool.list()
+      const tool = tools.find((item) => item.id === "question")
+      if (!tool) return { outcome: "cancelled" }
+      const callId = `call_acp_${randomUUID()}`
+      const result = await tool.execute({
+        questions: [{
+          header: "Question",
+          question,
+          options: options.map((option) => ({ label: String(option.name || option.optionId), description: "" })),
+        }],
+      } as any, {
+        sessionID: state.openCodeSessionId as any,
+        agent: (context.agent || "build") as any,
+        messageID: `msg_acp_${callId}` as any,
+        id: callId as any,
+        progress: async () => {},
+        signal: new AbortController().signal,
+      })
+      const answer = questionToolAnswer(result, question)
+      const selected = answer
+        ? options.find((option) => String(option.name || option.optionId || "").trim() === answer)
+        : undefined
+      return selected ? { outcome: "selected", optionId: selected.optionId } : { outcome: "cancelled" }
+    } catch (error) {
+      this.log("Question bridge failed; cancelling", error)
+      return { outcome: "cancelled" }
+    }
+  }
+
+  /** The next primary turn recreates the ACP session from the compacted prompt. */
+  private markCompactionPending(sessionId: string): void {
     const state = this.sessions.get(sessionId)
-    this.sessions.delete(sessionId)
-    this.signatureDirty.delete(sessionId)
-    await this.removePersisted(sessionId)
-    if (state) await this.client.closeSession(state.acpSessionId)
+    if (state) state.compactionPending = true
   }
 
   async forgetSession(sessionId: string): Promise<void> {
+    for (const control of this.activeStreams) {
+      if (control.openCodeSessionId !== sessionId) continue
+      control.cancelled = true
+      control.abort?.()
+      control.cancel?.()
+    }
     const states = [...this.sessions.values()].filter((state) => state.openCodeSessionId === sessionId)
     for (const state of states) this.sessions.delete(state.key)
     this.contexts.delete(sessionId)
@@ -903,8 +1000,12 @@ export class AntigravityRuntime {
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true
+    // Abort even streams still waiting on the session lock, before their
+    // runStream can create or prompt a session.
     for (const control of this.activeStreams) {
       control.cancelled = true
+      control.abort?.()
       control.cancel?.()
     }
     const pending = [...this.queues.values()]
@@ -979,6 +1080,7 @@ export class AntigravityRuntime {
     prompt: LanguageModelV3CallOptions["prompt"]
     tools?: OpenCodeToolSpec[]
   }): Promise<{ state: SessionState; fresh: boolean; handoff: string }> {
+    if (this.disposed) throw new Error("Antigravity ACP runtime is disposed")
     if (this.client.isClosed) {
       this.sessions.clear()
       await this.client.start()
@@ -1018,7 +1120,9 @@ export class AntigravityRuntime {
     let state = primary ? this.sessions.get(key) : undefined
     let recreate: string | undefined
     if (state && !this.client.isClosed) {
-      if (agent && state.agent !== agent) {
+      if (state.compactionPending) {
+        recreate = "context was compacted"
+      } else if (agent && state.agent !== agent) {
         // ACP only accepts instructions when a session is created, so a stale
         // agent prompt keeps the old mode (e.g. plan) active after a mode switch.
         recreate = `agent changed from ${state.agent || "none"} to ${agent}`
@@ -1066,10 +1170,14 @@ export class AntigravityRuntime {
           disabledTools,
           persisted,
         })
-        if (resumed) return { state: resumed, fresh: false, handoff: "" }
+        if (resumed) {
+          await this.applyMode(resumed.acpSessionId)
+          return { state: resumed, fresh: false, handoff: "" }
+        }
       }
     }
 
+    if (this.disposed) throw new Error("Antigravity ACP runtime is disposed")
     this.log("Creating ACP session", { mcpServers: mcpServers.map((server) => server.name), disabledTools: disabledTools?.length })
     const created = await this.client.newSession({
       cwd: directory,
@@ -1077,11 +1185,16 @@ export class AntigravityRuntime {
       systemPromptAppend: append,
       disabledTools,
     })
+    if (this.disposed) {
+      await this.client.closeSession(created.sessionId)
+      throw new Error("Antigravity ACP runtime is disposed")
+    }
+    if (exposesModelCatalog(created)) this.modelCatalog = buildModelCatalog(created)
     const modelConfigId = created.configOptions?.find((option) => option.id === "model")?.id
     const thoughtConfigId = created.configOptions?.find((option) => option.id === "thought_level" || option.id === "thinking_level")?.id
     const canSetModel = Boolean(modelConfigId || created.models?.availableModels?.length)
     this.log("ACP session created", { acpSessionId: created.sessionId, modelConfigId, thoughtConfigId })
-    state = {
+    const newState: SessionState = {
       key,
       openCodeSessionId: input.sessionId,
       acpSessionId: created.sessionId,
@@ -1096,13 +1209,29 @@ export class AntigravityRuntime {
       systemSignature: signature,
     }
     if (canSetModel) {
-      await this.applyModel(state.acpSessionId, input.modelId, state)
+      try {
+        await this.applyModel(newState.acpSessionId, input.modelId, newState)
+      } catch (error) {
+        // The model could not be applied; the new ACP session must not leak.
+        await this.client.closeSession(created.sessionId)
+        throw error
+      }
     } else {
       this.log("ACP session exposes no model options; using the server default")
     }
-    this.sessions.set(key, state)
-    await this.storePersisted(state)
-    return { state, fresh: true, handoff: conversationHandoff(input.prompt) }
+    await this.applyMode(newState.acpSessionId)
+    this.sessions.set(key, newState)
+    await this.storePersisted(newState)
+    return { state: newState, fresh: true, handoff: conversationHandoff(input.prompt) }
+  }
+
+  private async applyMode(sessionId: string): Promise<void> {
+    if (typeof this.client.setMode !== "function") return
+    try {
+      await this.client.setMode(sessionId, this.config.mode)
+    } catch (error) {
+      this.log("Could not set ACP session mode; keeping the server default", error)
+    }
   }
 
   private async resumeSession(input: {
@@ -1134,14 +1263,20 @@ export class AntigravityRuntime {
       await this.removePersisted(input.sessionId)
       return undefined
     }
+    let resumed: AcpSessionResult | undefined
     try {
-      const resumed = await this.client.resumeSession({
+      resumed = await this.client.resumeSession({
         sessionId: persisted.acpSessionId,
         cwd: input.directory,
         mcpServers: input.mcpServers,
         systemPromptAppend: input.append,
         disabledTools: input.disabledTools,
       })
+      if (this.disposed) {
+        await this.client.closeSession(resumed.sessionId)
+        return undefined
+      }
+      if (exposesModelCatalog(resumed)) this.modelCatalog = buildModelCatalog(resumed)
       const modelConfigId = resumed.configOptions?.find((option) => option.id === "model")?.id
       const thoughtConfigId = resumed.configOptions?.find((option) => option.id === "thought_level" || option.id === "thinking_level")?.id
       const canSetModel = Boolean(modelConfigId || resumed.models?.availableModels?.length)
@@ -1174,6 +1309,7 @@ export class AntigravityRuntime {
       await this.storePersisted(state)
       return state
     } catch (error) {
+      if (resumed) await this.client.closeSession(resumed.sessionId).catch(() => undefined)
       this.log("ACP session resume failed; creating a new one", error)
       await this.removePersisted(input.sessionId)
       return undefined
@@ -1218,6 +1354,7 @@ export class AntigravityRuntime {
   }
 
   async stream(modelId: string, options: LanguageModelV3CallOptions) {
+    if (this.disposed) throw new Error("Antigravity ACP runtime is disposed")
     const headers = options.headers || {}
     const sessionId = String(headers["x-opencode-session-id"] || `standalone-${Date.now()}`)
     const kind = String(headers["x-opencode-request-kind"] || "primary")
@@ -1235,9 +1372,10 @@ export class AntigravityRuntime {
     const variant = String(headers["x-opencode-model-variant"] || "").trim() || undefined
     const target = resolveAcpModelTarget(this.modelCatalog, modelId, variant)
     this.log("Resolved model target", { modelId, variant, acpModelId: target.acpModelId, agent })
-    const control: StreamControl = { cancelled: false, closed: false }
+    const control: StreamControl = { cancelled: false, closed: false, openCodeSessionId: sessionId }
     this.activeStreams.add(control)
     const turnAbort = new AbortController()
+    control.abort = () => turnAbort.abort(new Error("Stream disposed"))
     const forwardAbort = () => turnAbort.abort(options.abortSignal?.reason || new Error("Aborted"))
     if (options.abortSignal?.aborted) forwardAbort()
     else options.abortSignal?.addEventListener("abort", forwardAbort, { once: true })
@@ -1412,7 +1550,9 @@ export class AntigravityRuntime {
         await this.recordTurn(state, options.prompt, responseParts)
         const cancelled = ["cancelled", "canceled"].includes((result.stopReason || "").toLowerCase())
         if (kind === "compaction" && !cancelled && !signal.aborted && !control.cancelled) {
-          await this.invalidatePrimarySession(sessionId)
+          // The primary turn may still be in flight; mark it instead of
+          // closing its session. The next ensureSession recreates it.
+          this.markCompactionPending(sessionId)
         }
       }
       emit({ type: "finish", finishReason: decision.reason, usage })
@@ -1482,6 +1622,12 @@ export class AntigravityRuntime {
     }
     if (update.sessionUpdate === "usage_update") {
       io.setUsage({ used: update.used, size: update.size })
+      return
+    }
+    if (update.sessionUpdate === "config_option_update") {
+      const options = (update as any).configOptions ?? (update as any).config_options
+      const model = Array.isArray(options) ? options.find((option: any) => option?.id === "model") : undefined
+      if (model?.currentValue) this.log("ACP changed its model selection", { model: model.currentValue })
       return
     }
     if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return
