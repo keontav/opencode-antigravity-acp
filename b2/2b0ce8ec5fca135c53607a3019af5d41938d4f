@@ -1,0 +1,36 @@
+test/runtime.test.ts
+  s_d7122302890ba9::t_2bba242140acb0 243-250,252-398,413-414
+  s_d7122302890ba9::t_22f6a3a06ee3fb 2
+  s_d7122302890ba9::t_d56151ed1df4e7 251
+  s_d7122302890ba9::t_9d083faa8db1dd 399-412
+src/runtime.ts
+  s_d7122302890ba9::t_928b5120bf0aac 987,992-995
+  s_d7122302890ba9::t_4f394735aeadcf 449-454,460-465,468-473,489-499,501-540
+  s_d7122302890ba9::t_466393734e7587 24-25,552
+  s_d7122302890ba9::t_a5a2fb2957ad19 1167,1187,1202-1210,1212-1222,1229
+  s_d7122302890ba9::t_cc12dc695c0c2b 907,967-971
+  s_d7122302890ba9::t_cffdcd162e7927 1039,1047-1050
+  s_d7122302890ba9::t_3f85414e111147 986,988-991,996-1000
+  s_d7122302890ba9::t_32388205798dfb 575-584
+src/index.ts
+  s_d7122302890ba9::t_a5e7a803faf6f4 9
+  s_d7122302890ba9::t_96b96d39bbd81b 81-82,90-96
+  s_d7122302890ba9::t_3ed7ba57fa1a9e 216-224,238
+  s_d7122302890ba9::t_cbffac492fd000 128,145,155
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "b22b0ce8ec5fca135c53607a3019af5d41938d4f",
+  "prompts": {},
+  "sessions": {
+    "s_d7122302890ba9": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dad596204ffeOuOK3yiAxOkfHw",
+        "model": "deepseek-v4.1-flash"
+      },
+      "human_author": "Keon <keont+git@proton.me>"
+    }
+  }
+}
