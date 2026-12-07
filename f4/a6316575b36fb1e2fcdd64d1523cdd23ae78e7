@@ -1,0 +1,35 @@
+test/install.test.ts
+  s_55165cf7b22c4f::t_5f67d15b19ade6 1-128
+package.json
+  s_55165cf7b22c4f::t_8d98649ba6cacf 13-16
+README.md
+  s_55165cf7b22c4f::t_72046e7c3c293c 30-49
+  s_55165cf7b22c4f::t_344ecfc632dfda 87-90,92
+src/install.ts
+  s_55165cf7b22c4f::t_c2075b97b125df 93
+  s_55165cf7b22c4f::t_682d0381e91a5d 305-310
+  s_55165cf7b22c4f::t_0dbcec87706cd9 16,278-279
+  s_55165cf7b22c4f::t_8802077e3bb22e 209-211,213-226,228
+  s_55165cf7b22c4f::t_7cafb65f5573c6 1-15,17-92,94-208,212,227,229-277,280-301,303-304,311-359
+  s_55165cf7b22c4f::t_885374f710b03a 302
+src/acp.ts
+  s_55165cf7b22c4f::t_a715f5e7cd6ea9 189
+  s_55165cf7b22c4f::t_5812552cc7f9d3 5,155-156
+  s_55165cf7b22c4f::t_c7529235ff6eb9 157
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "f4a6316575b36fb1e2fcdd64d1523cdd23ae78e7",
+  "prompts": {},
+  "sessions": {
+    "s_55165cf7b22c4f": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_daff684ecffezfCQZD52wGOvBI",
+        "model": "deepseek-v4.1-flash"
+      },
+      "human_author": "Keon <keont+git@proton.me>"
+    }
+  }
+}
