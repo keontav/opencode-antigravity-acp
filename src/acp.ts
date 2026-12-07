@@ -2,6 +2,7 @@ import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { managedAcpBinary } from "./install"
 
 export type AcpAuthMethod =
   | "oauth-personal"
@@ -151,6 +152,9 @@ export function resolveAcpBinary(env: NodeJS.ProcessEnv = process.env): { binary
   const explicit = env.ANTIGRAVITY_ACP_BIN?.trim() || env.AGY_ACP_BIN?.trim()
   if (explicit) return { binary: explicit, args: [] }
 
+  const managed = managedAcpBinary(env)
+  if (managed && executable(managed.binary)) return managed
+
   if (env.AGY_BIN?.trim()) {
     return { binary: env.AGY_BIN.trim(), args: ["acp", "--stdio", "--process-per-session"] }
   }
@@ -182,7 +186,7 @@ export function resolveAcpBinary(env: NodeJS.ProcessEnv = process.env): { binary
   }
 
   throw new Error(
-    "Antigravity ACP server not found. Install Google Antigravity/Zed, or set ANTIGRAVITY_ACP_BIN to agy_acp_server.par (or AGY_BIN to the agy CLI).",
+    "Antigravity ACP server not found. Run `bun run install-acp` (or `npx tsx src/install.ts`) to install it, or set ANTIGRAVITY_ACP_BIN to agy_acp_server.par (or AGY_BIN to the agy CLI).",
   )
 }
 

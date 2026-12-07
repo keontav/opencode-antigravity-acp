@@ -10,7 +10,10 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "bun test",
-    "probe": "tsx src/probe.ts"
+    "probe": "tsx src/probe.ts",
+    "install-acp": "tsx src/install.ts",
+    "update-acp": "tsx src/install.ts --update",
+    "acp-check": "tsx src/install.ts --check"
   },
   "dependencies": {
     "@ai-sdk/provider": "^3.0.8",

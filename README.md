@@ -27,6 +27,26 @@ Add the checkout to `opencode.json`:
 
 Run `/reload` in the TUI if the provider does not appear immediately.
 
+## Install the ACP server
+
+The plugin can install and update Google's official Antigravity ACP archive from the Agent Client Protocol registry:
+
+```sh
+bun run install-acp
+```
+
+It downloads the archive for this platform, verifies its SHA-256, installs it under `~/.local/share/opencode-antigravity-acp`, and writes `current.json`. The plugin prefers that binary automatically. Running the command again updates an existing install.
+
+```sh
+bun run install-acp --check    # show installed vs latest
+bun run install-acp --force    # reinstall the current version
+bun run install-acp --dry-run  # print the target without downloading
+```
+
+Without Bun, use `npx tsx src/install.ts`. Options: `--home <dir>`, `--registry <url>`, `--archive <file>` (install from a local zip), `--platform <key>`. Environment: `OPENCODE_ANTIGRAVITY_HOME` and `ANTIGRAVITY_ACP_REGISTRY`.
+
+The archive is Google's own `agy_acp_server.par`/`localharness_external` release, subject to the Antigravity terms above.
+
 ## Models
 
 The provider is named **Google**. Its internal ID is `google-acp`, so it does not conflict with OpenCode's native Google provider.
@@ -64,11 +84,12 @@ Set `authMethod` in plugin options or `ANTIGRAVITY_ACP_AUTH_METHOD`.
 Server lookup order:
 
 1. `ANTIGRAVITY_ACP_BIN` or `AGY_ACP_BIN`
-2. `AGY_BIN`
-3. Zed's registry under `~/.local/share/zed/external_agents/registry/antigravity-acp/`
-4. `agy` on `PATH`, `~/.local/bin/agy`, or `~/bin/agy`
+2. Installer-managed binary under `OPENCODE_ANTIGRAVITY_HOME` (default `~/.local/share/opencode-antigravity-acp`)
+3. `AGY_BIN`
+4. Zed's registry under `~/.local/share/zed/external_agents/registry/antigravity-acp/`
+5. `agy` on `PATH`, `~/.local/bin/agy`, or `~/bin/agy`
 
-Direct `.par` launches use no arguments. CLI launches use `agy acp --stdio --process-per-session`.
+Direct `.par` launches use no arguments, except installer-recorded arguments other than `--uid=`. CLI launches use `agy acp --stdio --process-per-session`.
 
 ## Skills and tools
 
