@@ -3,6 +3,7 @@ import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
+import { pathToFileURL } from "node:url"
 import type { SkillInfo, OpenCodeToolSpec } from "./mcp"
 
 export type AcpPromptBlock =
@@ -134,7 +135,7 @@ function fileBlock(part: any): AcpPromptBlock | undefined {
   }
 
   if (data?.kind !== "bytes") return undefined
-  return { type: "resource_link", uri: `file://${writeAttachment(data.bytes, filename)}`, name: filename, mimeType: mediaType || undefined }
+  return { type: "resource_link", uri: pathToFileURL(writeAttachment(data.bytes, filename)).href, name: filename, mimeType: mediaType || undefined }
 }
 
 export function latestUserContent(prompt: LanguageModelV3Prompt): AcpPromptContent {

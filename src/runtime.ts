@@ -104,7 +104,7 @@ function summarizeToolResult(part: any): string {
  * Other provider protocols cannot serialize Antigravity's provider-executed
  * tool calls/results, so replay them as text when a non-ACP model runs next.
  */
-export function sanitizeAcpToolHistory(messages: any[]): void {
+export function sanitizeAcpToolHistory(messages: any[], targetProviderID?: string): void {
   for (let i = 0; i < messages.length; i++) {
     const message = messages[i]
     if (!Array.isArray(message?.content)) continue
@@ -116,6 +116,10 @@ export function sanitizeAcpToolHistory(messages: any[]): void {
         continue
       }
       if (part?.type === "compaction") {
+        if (targetProviderID && part.provider === targetProviderID) {
+          content.push(part)
+          continue
+        }
         changed = true
         const text = typeof part.text === "string" && part.text.trim()
           ? part.text

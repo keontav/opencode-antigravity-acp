@@ -180,7 +180,7 @@ export default Plugin.define({
       { providerID: PROVIDER_ID },
     )
     await ctx.session.hook("context", (input) => {
-      if (input.model.providerID !== PROVIDER_ID) sanitizeAcpToolHistory(input.messages as any[])
+      if (input.model.providerID !== PROVIDER_ID) sanitizeAcpToolHistory(input.messages as any[], String(input.model.providerID))
     })
     await ctx.session.hook(
       "model.request",

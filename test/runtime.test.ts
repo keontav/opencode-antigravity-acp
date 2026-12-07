@@ -362,4 +362,14 @@ describe("cross-provider history replay", () => {
     ])
     expect(messages[1].content).toEqual([{ type: "text", text: "[Antigravity context compaction summary unavailable]" }])
   })
+
+  it("keeps compaction parts that belong to the target provider", () => {
+    const messages: any[] = [
+      { role: "assistant", content: [{ type: "compaction", provider: "anthropic", text: "keep me" }] },
+      { role: "assistant", content: [{ type: "compaction", provider: "google-acp", text: "rewrite me" }] },
+    ]
+    sanitizeAcpToolHistory(messages, "anthropic")
+    expect(messages[0].content).toEqual([{ type: "compaction", provider: "anthropic", text: "keep me" }])
+    expect(messages[1].content).toEqual([{ type: "text", text: "rewrite me" }])
+  })
 })
