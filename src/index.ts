@@ -2,7 +2,7 @@ import { Model, Plugin, Provider } from "@opencode/plugin"
 import { AcpClient, resolveAcpBinary, type AcpAuthMethod, type AcpMcpServer } from "./acp"
 import { FALLBACK_MODELS, type AcpDiscoveredModel } from "./models"
 import { AntigravityRuntime, sanitizeAcpToolHistory } from "./runtime"
-import { deriveTitle } from "./prompt"
+import { titleFromMessages } from "./prompt"
 
 const PROVIDER_ID = "google-acp" as Provider.ID
 const PACKAGE = `aisdk:${PROVIDER_ID}`
@@ -126,7 +126,7 @@ export default Plugin.define({
         capabilities: {
           ...model.capabilities,
           tools: true,
-          input: ["text", "image", "audio"],
+          input: ["text", "image", "audio", "pdf"],
           output: ["text"],
           temperature: false,
         },
@@ -197,7 +197,8 @@ export default Plugin.define({
       "title",
       (input) => {
         if (input.model.providerID !== PROVIDER_ID || !ownsModel(String(input.model.id))) return
-        input.result = deriveTitle(input.messages as any)
+        const title = titleFromMessages(input.messages as any, input.result)
+        if (title !== undefined) input.result = title
       },
       { providerID: PROVIDER_ID },
     )

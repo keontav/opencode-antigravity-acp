@@ -1,10 +1,22 @@
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
+import { createHash } from "node:crypto"
+import { existsSync, mkdirSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { basename, join } from "node:path"
 import type { SkillInfo, OpenCodeToolSpec } from "./mcp"
+
+export type AcpPromptBlock =
+  | { type: "text"; text: string }
+  | { type: "image" | "audio"; data: string; mimeType: string }
+  | { type: "resource_link"; uri: string; name: string; mimeType?: string }
+  | { type: "resource"; resource: { uri: string; mimeType?: string; text?: string; blob?: string } }
 
 export interface AcpPromptContent {
   text: string
-  blocks: Array<{ type: "text"; text: string } | { type: "image" | "audio"; data: string; mimeType: string }>
+  blocks: AcpPromptBlock[]
 }
+
+const ATTACHMENT_DIR = join(tmpdir(), "opencode-antigravity-attachments")
 
 function partText(part: any): string {
   if (!part) return ""
@@ -32,19 +44,97 @@ function safeStringify(value: unknown): string {
   }
 }
 
-function fileBlock(part: any): { type: "image" | "audio"; data: string; mimeType: string } | undefined {
-  const mediaType = String(part.mediaType || "")
-  if (!mediaType.startsWith("image/") && !mediaType.startsWith("audio/")) return undefined
-  let data: string
-  if (part.data instanceof Uint8Array) {
-    data = Buffer.from(part.data).toString("base64")
-  } else if (typeof part.data === "string") {
-    const comma = part.data.indexOf(",")
-    data = part.data.startsWith("data:") && comma >= 0 ? part.data.slice(comma + 1) : part.data
-  } else {
+type AttachmentData =
+  | { kind: "bytes"; bytes: Uint8Array }
+  | { kind: "text"; text: string }
+  | { kind: "url"; url: URL }
+
+function decodeBase64(value: string, strict: boolean): Uint8Array | undefined {
+  const compact = value.replace(/\s+/g, "")
+  if (!compact || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) return undefined
+  if (strict) {
+    const bytes = Buffer.from(compact, "base64")
+    if (compact.length % 4 !== 0 || bytes.toString("base64").replace(/=+$/, "") !== compact.replace(/=+$/, "")) return undefined
+    return new Uint8Array(bytes)
+  }
+  return new Uint8Array(Buffer.from(compact, "base64"))
+}
+
+function parseDataUrl(value: string): Uint8Array | undefined {
+  const match = /^data:([^,]*),([\s\S]*)$/i.exec(value)
+  if (!match) return undefined
+  if (/;base64(?:;|$)/i.test(match[1])) return decodeBase64(match[2], false)
+  try {
+    return new TextEncoder().encode(decodeURIComponent(match[2]))
+  } catch {
     return undefined
   }
-  return { type: mediaType.startsWith("audio/") ? "audio" : "image", data, mimeType: mediaType }
+}
+
+function attachmentData(data: unknown): AttachmentData | undefined {
+  if (data instanceof Uint8Array) return { kind: "bytes", bytes: data }
+  if (data instanceof ArrayBuffer) return { kind: "bytes", bytes: new Uint8Array(data) }
+  if (typeof data === "string") {
+    if (/^data:/i.test(data)) {
+      const bytes = parseDataUrl(data)
+      return bytes ? { kind: "bytes", bytes } : undefined
+    }
+    const bytes = decodeBase64(data, true)
+    return bytes ? { kind: "bytes", bytes } : { kind: "text", text: data }
+  }
+  if (data instanceof URL) {
+    if (data.protocol !== "data:") return { kind: "url", url: data }
+    const bytes = parseDataUrl(data.href)
+    return bytes ? { kind: "bytes", bytes } : undefined
+  }
+  return undefined
+}
+
+function isTextual(mediaType: string): boolean {
+  return (
+    mediaType.startsWith("text/") ||
+    ["application/json", "application/xml", "application/javascript", "application/x-javascript", "application/yaml", "application/x-yaml", "application/toml"].includes(mediaType) ||
+    mediaType.endsWith("+json") ||
+    mediaType.endsWith("+xml")
+  )
+}
+
+// shortcut: attachment temp files are not cleaned up; add disposal cleanup if this grows.
+function writeAttachment(bytes: Uint8Array, filename: string): string {
+  const safeName = basename(filename).replace(/[^a-zA-Z0-9._-]/g, "_") || "attachment"
+  const hash = createHash("sha256").update(bytes).update(safeName).digest("hex").slice(0, 16)
+  const path = join(ATTACHMENT_DIR, `${hash}-${safeName}`)
+  mkdirSync(ATTACHMENT_DIR, { recursive: true })
+  if (!existsSync(path)) writeFileSync(path, bytes)
+  return path
+}
+
+function fileBlock(part: any): AcpPromptBlock | undefined {
+  if (part.type !== "file") return undefined
+  const mediaType = String(part.mediaType || "")
+  const filename = String(part.filename || "attachment")
+  const data = attachmentData(part.data)
+
+  if (data?.kind === "url") {
+    return { type: "resource_link", uri: data.url.href, name: filename, mimeType: mediaType || undefined }
+  }
+
+  if (mediaType.startsWith("image/") || mediaType.startsWith("audio/")) {
+    if (data?.kind !== "bytes") return undefined
+    return {
+      type: mediaType.startsWith("audio/") ? "audio" : "image",
+      data: Buffer.from(data.bytes).toString("base64"),
+      mimeType: mediaType,
+    }
+  }
+
+  if (isTextual(mediaType)) {
+    const text = data?.kind === "text" ? data.text : data?.kind === "bytes" ? Buffer.from(data.bytes).toString("utf8") : undefined
+    return text === undefined ? undefined : { type: "text", text: `[file: ${filename}]\n${text}` }
+  }
+
+  if (data?.kind !== "bytes") return undefined
+  return { type: "resource_link", uri: `file://${writeAttachment(data.bytes, filename)}`, name: filename, mimeType: mediaType || undefined }
 }
 
 export function latestUserContent(prompt: LanguageModelV3Prompt): AcpPromptContent {
@@ -68,9 +158,10 @@ export function latestUserContent(prompt: LanguageModelV3Prompt): AcpPromptConte
       textParts.push(part.text)
       blocks.push({ type: "text", text: part.text })
     } else {
-      const file = fileBlock(part)
-      if (file) {
-        blocks.push(file)
+      const block = fileBlock(part)
+      if (block) {
+        blocks.push(block)
+        if (block.type === "text") textParts.push(block.text)
       } else {
         const text = partText(part)
         if (text) {
@@ -161,10 +252,27 @@ export function buildSystemAppend(input: {
   return sections.join("\n\n").slice(0, 140_000)
 }
 
+export function titleSource(prompt: string): string {
+  const framed = /<(message|conversation)>([\s\S]*?)<\/\1>/.exec(prompt)
+  if (!framed) return prompt
+  if (framed[1] === "message") return framed[2]
+  const lines = framed[2]
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+  const user = lines.find((line) => /^user:/i.test(line))
+  return user ? user.replace(/^User:\s*/i, "") : lines[0] || ""
+}
+
+export function titleFromMessages(messages: LanguageModelV3Prompt, existing?: string): string | undefined {
+  if (existing) return undefined
+  return deriveTitle(messages)
+}
+
 export function deriveTitle(prompt: LanguageModelV3Prompt): string {
   for (const message of prompt) {
     if (message.role !== "user") continue
-    const text = messageText(message).replace(/\s+/g, " ").trim()
+    const text = titleSource(messageText(message)).replace(/\s+/g, " ").trim()
     if (!text) continue
     return text.length > 64 ? `${text.slice(0, 61)}...` : text
   }
