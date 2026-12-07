@@ -34,6 +34,7 @@ interface SessionState {
   openCodeSessionId: string
   acpSessionId: string
   modelId?: string
+  agent?: string
   canSetModel: boolean
   modelConfigId?: string
   thoughtConfigId?: string
@@ -49,6 +50,8 @@ interface StreamControl {
 
 interface AcpToolStreamState {
   name: string
+  title?: string
+  kind?: string
   emitted: boolean
   completed: boolean
   input?: unknown
@@ -56,6 +59,61 @@ interface AcpToolStreamState {
 }
 
 type StreamEmit = (part: LanguageModelV3StreamPart) => void
+
+type ToolArgs = Record<string, unknown>
+
+const FILE_PATH_KEYS = ["TargetFile", "target_file", "FilePath", "file_path", "AbsolutePath", "absolute_path", "path"]
+const DIRECTORY_PATH_KEYS = ["DirectoryPath", "directory_path", "SearchDirectory", "search_directory", "SearchPath", "search_path", "path"]
+const OLD_CONTENT_KEYS = ["TargetContent", "target_content", "old_content", "old_text"]
+const NEW_CONTENT_KEYS = ["ReplacementContent", "replacement_content", "CodeContent", "code_content", "new_text", "newText", "content", "Content", "text"]
+const QUERY_KEYS = ["Query", "query", "Pattern", "pattern"]
+const EXEC_COMMAND_KEYS = ["CommandLine", "command_line", "command"]
+const EXEC_CWD_KEYS = ["Cwd", "cwd", "working_dir", "workingDir", "Workdir", "workdir"]
+
+const ACP_METADATA = { "google-acp": { acp: true } }
+const ACP_NATIVE_TOOL_NAMES = new Set(["read", "write", "edit", "shell", "glob", "grep", "webfetch", "websearch"])
+
+function isAcpHostedTool(part: any): boolean {
+  if (part?.providerExecuted !== true) return false
+  if (part.providerMetadata?.["google-acp"]) return true
+  const name = String(part.name ?? "")
+  return name.startsWith("acp_") || ACP_NATIVE_TOOL_NAMES.has(name)
+}
+
+function summarizeToolResult(part: any): string {
+  const result = part?.result
+  const value = result && typeof result === "object" && "value" in result ? result.value : result
+  const text = Array.isArray(value)
+    ? value.map((item: any) => item?.type === "text" ? String(item.text ?? "") : `[file ${item?.mime ?? ""}]`).join("\n")
+    : typeof value === "string" ? value : safeJson(value)
+  return text.length > 6_000 ? `${text.slice(0, 6_000)}\n[output truncated]` : text
+}
+
+/**
+ * Other provider protocols cannot serialize Antigravity's provider-executed
+ * tool calls/results, so replay them as text when a non-ACP model runs next.
+ */
+export function sanitizeAcpToolHistory(messages: any[]): void {
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i]
+    if (message?.role !== "assistant" || !Array.isArray(message.content)) continue
+    let changed = false
+    const content: any[] = []
+    for (const part of message.content) {
+      if (!isAcpHostedTool(part)) {
+        content.push(part)
+        continue
+      }
+      changed = true
+      content.push(part.type === "tool-call"
+        ? { type: "text", text: `[Antigravity tool call ${part.name}: ${safeJson(part.input).slice(0, 2_000)}]` }
+        : { type: "text", text: `[Antigravity tool ${part.name} result: ${summarizeToolResult(part)}]` })
+    }
+    if (changed) {
+      messages[i] = content.length ? { ...message, content } : { ...message, content: [{ type: "text", text: "[Antigravity turn completed]" }] }
+    }
+  }
+}
 
 function safeJson(value: unknown): string {
   if (typeof value === "string") return value
@@ -109,6 +167,190 @@ function updateOutput(update: AcpSessionUpdate): unknown {
 
 function sanitizeToolName(name: string): string {
   return name.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80) || "tool"
+}
+
+function asRecord(value: unknown): ToolArgs | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as ToolArgs : undefined
+}
+
+function stringArg(args: ToolArgs | undefined, keys: readonly string[], allowEmpty = false): string | undefined {
+  for (const key of keys) {
+    const value = args?.[key]
+    if (typeof value === "string" && (allowEmpty || value.trim())) return value
+  }
+  return undefined
+}
+
+function numberArg(args: ToolArgs | undefined, keys: readonly string[]): number | undefined {
+  for (const key of keys) {
+    const value = args?.[key]
+    const number = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN
+    if (Number.isFinite(number) && number >= 0) return number
+  }
+  return undefined
+}
+
+function booleanArg(args: ToolArgs | undefined, keys: readonly string[]): boolean | undefined {
+  for (const key of keys) {
+    const value = args?.[key]
+    if (typeof value === "boolean") return value
+  }
+  return undefined
+}
+
+function listArg(args: ToolArgs | undefined, keys: readonly string[]): unknown[] {
+  for (const key of keys) {
+    const value = args?.[key]
+    if (Array.isArray(value)) return value
+  }
+  return []
+}
+
+function acpToolName(update: { title?: string; name?: string }): string {
+  const title = typeof update.title === "string" ? update.title.trim() : ""
+  const match = /^(?:Running|Run)\s+(.+?)(?:\?)?$/.exec(title)
+  return match?.[1] || String(update.name || "").trim()
+}
+
+function readInput(path: string, args: ToolArgs | undefined): ToolArgs {
+  const input: ToolArgs = { path }
+  const start = numberArg(args, ["StartLine", "start_line", "offset", "Offset"])
+  const end = numberArg(args, ["EndLine", "end_line"])
+  if (start !== undefined && start > 1) input.offset = start
+  if (end !== undefined && end > 0) input.limit = Math.max(1, end - ((input.offset as number | undefined) ?? 1) + 1)
+  return input
+}
+
+function grepInput(pattern: string, path: string | undefined, args: ToolArgs | undefined): ToolArgs {
+  const input: ToolArgs = { pattern }
+  if (path) input.path = path
+  const includes = stringArg(args, ["Includes", "includes", "Include", "include", "Glob", "glob"])
+  if (includes) input.include = includes
+  if (booleanArg(args, ["IsRegex", "is_regex"]) === false) input.literal = true
+  if (booleanArg(args, ["CaseInsensitive", "case_insensitive"]) === true) input.caseSensitive = false
+  return input
+}
+
+function editInput(path: string, args: ToolArgs | undefined): ToolArgs | undefined {
+  const oldString = stringArg(args, OLD_CONTENT_KEYS, true)
+  const newString = stringArg(args, NEW_CONTENT_KEYS, true)
+  if (newString === undefined) return
+  const input: ToolArgs = { path, oldString: oldString ?? "", newString }
+  const replaceAll = booleanArg(args, ["AllowMultiple", "allow_multiple"])
+  if (replaceAll !== undefined) input.replaceAll = replaceAll
+  return input
+}
+
+/**
+ * Maps Antigravity's built-in ACP tools onto the tool names and argument
+ * shapes native OpenCode models use, so the timeline reads like a native turn.
+ * Unknown and MCP tools keep an `acp_` name and pass their arguments through.
+ */
+export function openCodeToolCall(update: { title?: string; name?: string; kind?: string; rawInput?: unknown }): { name: string; input: ToolArgs } {
+  const args = asRecord(update.rawInput)
+  const kind = String(update.kind || "").toLowerCase()
+  const rawName = acpToolName(update).toLowerCase()
+  const filePath = stringArg(args, FILE_PATH_KEYS)
+  const directory = stringArg(args, DIRECTORY_PATH_KEYS)
+  const query = stringArg(args, QUERY_KEYS)
+  const unknown = (label: string): { name: string; input: ToolArgs } => ({
+    name: sanitizeToolName(label.startsWith("acp_") ? label : `acp_${label || "tool"}`),
+    input: args ?? {},
+  })
+
+  if (kind === "execute" || rawName === "run_command" || rawName === "shell") {
+    const command = stringArg(args, EXEC_COMMAND_KEYS)
+    if (command) {
+      const input: ToolArgs = { command }
+      const workdir = stringArg(args, EXEC_CWD_KEYS)
+      if (workdir) input.workdir = workdir
+      return { name: "shell", input }
+    }
+    return unknown("run_command")
+  }
+
+  switch (rawName) {
+    case "view_file":
+    case "read_file":
+    case "client_view_file": {
+      const path = filePath ?? directory
+      if (path) return { name: "read", input: readInput(path, args) }
+      break
+    }
+    case "list_directory":
+    case "list_dir":
+      if (directory ?? filePath) return { name: "read", input: { path: directory ?? filePath! } }
+      break
+    case "search_directory":
+    case "grep_search": {
+      const path = directory ?? filePath
+      if (query) return { name: "grep", input: grepInput(query, path, args) }
+      break
+    }
+    case "find_file":
+    case "find_by_name": {
+      const pattern = query ?? "*"
+      const input: ToolArgs = { pattern }
+      const path = directory ?? filePath
+      if (path) input.path = path
+      return { name: "glob", input }
+    }
+    case "create_file":
+    case "write_file":
+    case "write_to_file":
+    case "client_create_file":
+      if (filePath) {
+        return { name: "write", input: { path: filePath, content: stringArg(args, NEW_CONTENT_KEYS, true) ?? "" } }
+      }
+      break
+    case "edit_file":
+    case "client_edit_file":
+    case "replace_file_content": {
+      if (filePath) {
+        const input = editInput(filePath, args)
+        const oldString = stringArg(args, OLD_CONTENT_KEYS, true)
+        if (input && (rawName === "replace_file_content" || oldString !== undefined)) return { name: "edit", input }
+        return { name: "write", input: { path: filePath, content: stringArg(args, NEW_CONTENT_KEYS, true) ?? "" } }
+      }
+      break
+    }
+    case "multi_replace_file_content": {
+      const chunk = asRecord(listArg(args, ["ReplacementChunks", "replacement_chunks"])[0])
+      const path = filePath ?? stringArg(chunk, FILE_PATH_KEYS)
+      if (path) {
+        const input = editInput(path, chunk)
+        if (input) return { name: "edit", input }
+      }
+      break
+    }
+    case "read_url_content": {
+      const url = stringArg(args, ["Url", "url", "URL"])
+      if (url) return { name: "webfetch", input: { url, format: "markdown" } }
+      break
+    }
+    case "search_web": {
+      const search = stringArg(args, ["Query", "query"])
+      if (search) return { name: "websearch", input: { query: search } }
+      break
+    }
+  }
+
+  if (kind === "read" && (filePath ?? directory)) {
+    return { name: "read", input: readInput((filePath ?? directory)!, args) }
+  }
+  if (kind === "search" && query) {
+    return { name: "grep", input: grepInput(query, directory ?? filePath, args) }
+  }
+  if (kind === "fetch") {
+    const url = stringArg(args, ["Url", "url", "URL"])
+    if (url) return { name: "webfetch", input: { url, format: "markdown" } }
+  }
+  if (kind === "edit" && filePath) {
+    const input = editInput(filePath, args)
+    if (input) return { name: "edit", input }
+  }
+
+  return unknown(rawName || kind || "tool")
 }
 
 function permissionAction(tool: AcpPermissionRequest["toolCall"]): string {
@@ -349,21 +591,31 @@ export class AntigravityRuntime {
     sessionId: string
     kind: string
     modelId: string
+    agent?: string
     prompt: LanguageModelV3CallOptions["prompt"]
   }): Promise<{ state: SessionState; fresh: boolean; handoff: string }> {
     if (this.client.isClosed) {
       this.sessions.clear()
       await this.client.start()
     }
-    this.log("Ensuring ACP session", { sessionId: input.sessionId, kind: input.kind, modelId: input.modelId })
+    this.log("Ensuring ACP session", { sessionId: input.sessionId, kind: input.kind, modelId: input.modelId, agent: input.agent })
     const primary = input.kind === "primary"
     const key = primary ? input.sessionId : `${input.sessionId}:${input.kind}:${Date.now()}:${Math.random().toString(36).slice(2)}`
     let state = primary ? this.sessions.get(key) : undefined
+    if (state && !this.client.isClosed && input.agent && state.agent !== input.agent) {
+      // ACP only accepts instructions when a session is created, so a stale
+      // agent prompt keeps the old mode (e.g. plan) active after a mode switch.
+      this.log("Agent changed; recreating ACP session", { from: state.agent, to: input.agent })
+      this.sessions.delete(key)
+      await this.client.closeSession(state.acpSessionId)
+      state = undefined
+    }
     if (state && !this.client.isClosed) {
       if (state.canSetModel && state.modelId !== input.modelId) {
         await this.applyModel(state.acpSessionId, input.modelId, state)
         state.modelId = input.modelId
       }
+      if (input.agent) state.agent = input.agent
       state.turns++
       return { state, fresh: false, handoff: "" }
     }
@@ -395,6 +647,7 @@ export class AntigravityRuntime {
       openCodeSessionId: input.sessionId,
       acpSessionId: created.sessionId,
       modelId: canSetModel ? input.modelId : undefined,
+      agent: input.agent,
       canSetModel,
       modelConfigId,
       thoughtConfigId,
@@ -451,9 +704,10 @@ export class AntigravityRuntime {
     const headers = options.headers || {}
     const sessionId = String(headers["x-opencode-session-id"] || `standalone-${Date.now()}`)
     const kind = String(headers["x-opencode-request-kind"] || "primary")
+    const agent = String(headers["x-opencode-agent"] || "").trim() || this.contexts.get(sessionId)?.agent
     const variant = String(headers["x-opencode-model-variant"] || "").trim() || undefined
     const target = resolveAcpModelTarget(this.modelCatalog, modelId, variant)
-    this.log("Resolved model target", { modelId, variant, acpModelId: target.acpModelId })
+    this.log("Resolved model target", { modelId, variant, acpModelId: target.acpModelId, agent })
     const control: StreamControl = { cancelled: false, closed: false }
     this.activeStreams.add(control)
     const turnAbort = new AbortController()
@@ -485,7 +739,7 @@ export class AntigravityRuntime {
             }
           }
           emit({ type: "stream-start", warnings: [] })
-          void self.withSessionLock(sessionId, () => self.runStream(emit, close, target.acpModelId, options, sessionId, kind, turnAbort.signal, control)).catch((error) => {
+          void self.withSessionLock(sessionId, () => self.runStream(emit, close, target.acpModelId, options, sessionId, kind, agent, turnAbort.signal, control)).catch((error) => {
             if (control.closed || control.cancelled) return
             emit({ type: "error", error: error instanceof Error ? error : new Error(String(error)) })
             emit({ type: "finish", finishReason: { unified: "error", raw: String(error) }, usage: convertUsage() })
@@ -510,6 +764,7 @@ export class AntigravityRuntime {
     options: LanguageModelV3CallOptions,
     sessionId: string,
     kind: string,
+    agent: string | undefined,
     signal: AbortSignal,
     control: StreamControl,
   ): Promise<void> {
@@ -546,6 +801,7 @@ export class AntigravityRuntime {
           result: { text: signal.aborted ? "Tool call cancelled." : "Tool call ended before completion." },
           isError: !signal.aborted,
           dynamic: true,
+          providerMetadata: ACP_METADATA,
         })
       }
     }
@@ -554,7 +810,7 @@ export class AntigravityRuntime {
 
     try {
       if (signal.aborted) throw signal.reason || new Error("Aborted")
-      const prepared = await this.ensureSession({ sessionId, kind, modelId, prompt: options.prompt })
+      const prepared = await this.ensureSession({ sessionId, kind, modelId, agent, prompt: options.prompt })
       state = prepared.state
       unsubscribe = this.client.subscribe(state.acpSessionId, (update) => this.handleUpdate(update, emit, tools, {
         closeText,
@@ -661,7 +917,13 @@ export class AntigravityRuntime {
     if (!tool) {
       const meta = (update as any)._meta?.mcp as { tool?: string; server?: string } | undefined
       const original = String(update.name || update.title || update.kind || meta?.tool || "tool")
-      tool = { name: sanitizeToolName(original.startsWith("acp_") ? original : `acp_${original}`), emitted: false, completed: false }
+      tool = {
+        name: sanitizeToolName(original.startsWith("acp_") ? original : `acp_${original}`),
+        title: typeof update.title === "string" ? update.title : undefined,
+        kind: typeof update.kind === "string" ? update.kind : undefined,
+        emitted: false,
+        completed: false,
+      }
       tools.set(callId, tool)
     }
     const incomingInput = update.rawInput !== undefined ? update.rawInput : (update as any).args
@@ -670,11 +932,17 @@ export class AntigravityRuntime {
     const status = String(update.status || "").toLowerCase()
     const terminal = status === "completed" || status === "failed" || status === "error"
     if (!tool.emitted && (hasToolInput(tool.input) || terminal)) {
-      const input = toolInputJson(tool.input ?? {})
-      emit({ type: "tool-input-start", id: callId, toolName: tool.name, providerExecuted: true, dynamic: true, title: update.title })
+      const call = openCodeToolCall({
+        title: tool.title ?? update.title,
+        kind: tool.kind ?? update.kind,
+        rawInput: tool.input,
+      })
+      tool.name = call.name
+      const input = toolInputJson(call.input)
+      emit({ type: "tool-input-start", id: callId, toolName: tool.name, providerExecuted: true, dynamic: true })
       emit({ type: "tool-input-delta", id: callId, delta: input })
       emit({ type: "tool-input-end", id: callId })
-      emit({ type: "tool-call", toolCallId: callId, toolName: tool.name, input, providerExecuted: true, dynamic: true })
+      emit({ type: "tool-call", toolCallId: callId, toolName: tool.name, input, providerExecuted: true, dynamic: true, providerMetadata: ACP_METADATA })
       tool.emitted = true
     }
     if (tool.emitted && !tool.completed && terminal) {
@@ -686,6 +954,7 @@ export class AntigravityRuntime {
         result: { text: compactToolOutput(tool.output ?? "") },
         isError: status === "failed" || status === "error",
         dynamic: true,
+        providerMetadata: ACP_METADATA,
       })
     }
   }

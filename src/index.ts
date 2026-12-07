@@ -1,7 +1,7 @@
 import { Model, Plugin, Provider } from "@opencode/plugin"
 import { AcpClient, resolveAcpBinary, type AcpAuthMethod, type AcpMcpServer } from "./acp"
 import { FALLBACK_MODELS, type AcpDiscoveredModel } from "./models"
-import { AntigravityRuntime } from "./runtime"
+import { AntigravityRuntime, sanitizeAcpToolHistory } from "./runtime"
 import { deriveTitle } from "./prompt"
 
 const PROVIDER_ID = "google-acp" as Provider.ID
@@ -179,6 +179,9 @@ export default Plugin.define({
       },
       { providerID: PROVIDER_ID },
     )
+    await ctx.session.hook("context", (input) => {
+      if (input.model.providerID !== PROVIDER_ID) sanitizeAcpToolHistory(input.messages as any[])
+    })
     await ctx.session.hook(
       "model.request",
       (input) => {
