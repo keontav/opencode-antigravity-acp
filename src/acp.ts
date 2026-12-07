@@ -186,6 +186,14 @@ export function resolveAcpBinary(env: NodeJS.ProcessEnv = process.env): { binary
   )
 }
 
+function antigravityMeta(params: { systemPromptAppend?: string; disabledTools?: string[] }): Record<string, unknown> | undefined {
+  const antigravity: Record<string, unknown> = {}
+  if (params.systemPromptAppend) antigravity.systemPrompt = { append: params.systemPromptAppend }
+  // An empty array is a real filter (disables nothing) and clears a persisted one.
+  if (params.disabledTools !== undefined) antigravity.disabledTools = params.disabledTools
+  return Object.keys(antigravity).length ? { antigravity } : undefined
+}
+
 export class AcpClient {
   readonly binary: string
   readonly args: string[]
@@ -381,14 +389,14 @@ export class AcpClient {
     cwd?: string
     mcpServers?: AcpMcpServer[]
     systemPromptAppend?: string
+    disabledTools?: string[]
   }): Promise<AcpSessionResult> {
     const payload: Record<string, unknown> = {
       cwd: params.cwd || this.cwd,
       mcpServers: params.mcpServers || [],
     }
-    if (params.systemPromptAppend) {
-      payload._meta = { antigravity: { systemPrompt: { append: params.systemPromptAppend } } }
-    }
+    const meta = antigravityMeta(params)
+    if (meta) payload._meta = meta
     return this.request<AcpSessionResult>("session/new", payload, 30_000)
   }
 
@@ -397,6 +405,7 @@ export class AcpClient {
     cwd?: string
     mcpServers?: AcpMcpServer[]
     systemPromptAppend?: string
+    disabledTools?: string[]
     additionalDirectories?: string[]
   }): Promise<AcpSessionResult> {
     const payload: Record<string, unknown> = {
@@ -405,9 +414,8 @@ export class AcpClient {
       mcpServers: params.mcpServers || [],
     }
     if (params.additionalDirectories !== undefined) payload.additionalDirectories = params.additionalDirectories
-    if (params.systemPromptAppend) {
-      payload._meta = { antigravity: { systemPrompt: { append: params.systemPromptAppend } } }
-    }
+    const meta = antigravityMeta(params)
+    if (meta) payload._meta = meta
     // session/resume omits sessionId from its response; keep the result shape uniform.
     return this.request<AcpSessionResult>("session/resume", payload, 30_000).then((result) => ({
       ...result,

@@ -88,3 +88,27 @@ describe("ACP prompt timeout", () => {
     expect(writes[1].params).toEqual({ requestId: writes[0].id })
   })
 })
+
+describe("ACP built-in tool filter", () => {
+  it("sends disabled built-in tools on session creation and resume", async () => {
+    const { client, calls } = stubClient()
+    await client.newSession({
+      cwd: "/tmp/other",
+      mcpServers: [],
+      systemPromptAppend: "be brief",
+      disabledTools: ["run_command", "finish"],
+    })
+    await client.resumeSession({ sessionId: "session-1", disabledTools: ["view_file"] })
+
+    expect(calls[0].params._meta).toEqual({
+      antigravity: { systemPrompt: { append: "be brief" }, disabledTools: ["run_command", "finish"] },
+    })
+    expect(calls[1].params._meta).toEqual({ antigravity: { disabledTools: ["view_file"] } })
+  })
+
+  it("omits the extension meta when nothing needs to be sent", async () => {
+    const { client, calls } = stubClient()
+    await client.newSession({ cwd: "/tmp" })
+    expect(calls[0].params._meta).toBeUndefined()
+  })
+})

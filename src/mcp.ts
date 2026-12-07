@@ -241,7 +241,7 @@ export class OpenCodeMcpBridge {
     if (this.options.tools !== false) {
       for (const tool of await this.options.getTools(sessionId)) {
         const name = toolName(tool.id)
-        if (name === "skill" || name === "skills_list") continue
+        if (tool.id === "skill" || tool.id === "skills_list") continue
         tools.push({
           name,
           description: `OpenCode tool ${tool.id}: ${tool.description}`,

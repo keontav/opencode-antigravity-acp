@@ -109,6 +109,30 @@ const EXEC_CWD_KEYS = ["Cwd", "cwd", "working_dir", "workingDir", "Workdir", "wo
 
 const ACP_METADATA = { "google-acp": { acp: true } }
 
+/**
+ * Every canonical Antigravity built-in tool (the `BuiltinTools` values in
+ * `google.antigravity.types`). Ephemeral requests disable all of them so a
+ * title/compaction/generate turn cannot run tools.
+ */
+const ACP_BUILTIN_TOOLS = [
+  "list_directory",
+  "search_directory",
+  "find_file",
+  "view_file",
+  "create_file",
+  "edit_file",
+  "run_command",
+  "ask_question",
+  "invoke_subagent",
+  "start_subagent", // legacy alias of invoke_subagent; kept so older servers disable it too
+  "run_workflow",
+  "generate_image",
+  "search_web",
+  "read_url_content",
+  "schedule",
+  "finish",
+] as const
+
 function isAcpToolPart(part: any): boolean {
   if (part?.type !== "tool-call" && part?.type !== "tool-result") return false
   if (part.providerMetadata?.["google-acp"]) return true
@@ -443,36 +467,107 @@ export function openCodeToolCall(update: { title?: string; name?: string; kind?:
   return unknown(rawName || kind || "tool")
 }
 
-function permissionAction(tool: AcpPermissionRequest["toolCall"]): string {
-  const kind = String(tool?.kind || tool?.name || "acp").toLowerCase()
-  if (/(execute|command|shell|terminal)/.test(kind)) return "shell"
-  if (/(edit|write|delete|move|create|patch)/.test(kind)) return "write"
-  if (/(read|view|search|grep|glob)/.test(kind)) return "read"
-  return kind || "acp"
+const PERMISSION_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^(?:shell|execute|command|terminal|run_command)$/, "shell"],
+  [/^(?:edit|write|delete|move|create|patch|edit_file|create_file|write_file|multi_replace_file_content|replace_file_content)$/, "edit"],
+  [/^(?:grep|search|search_directory|grep_search)$/, "grep"],
+  [/^(?:glob|find|find_file|find_by_name)$/, "glob"],
+  [/^(?:webfetch|fetch|read_url_content|read_url)$/, "webfetch"],
+  [/^(?:websearch|search_web|web_search)$/, "websearch"],
+  [/^(?:read|view|list|view_file|read_file|list_directory|list_dir)$/, "read"],
+]
+
+function permissionKind(value: string): string | undefined {
+  const name = value.trim().toLowerCase().replace(/^oc_/, "").replace(/^acp_/, "")
+  if (!name) return undefined
+  for (const [pattern, action] of PERMISSION_PATTERNS) {
+    if (pattern.test(name)) return action
+  }
+  // Legacy loose matching for names that are not exact native/built-in names.
+  if (/(execute|command|shell|terminal)/.test(name)) return "shell"
+  if (/(edit|write|delete|move|create|patch)/.test(name)) return "edit"
+  if (/(search_web|websearch)/.test(name)) return "websearch"
+  if (/(fetch|read_url_content|url_content)/.test(name)) return "webfetch"
+  if (/(search|grep)/.test(name)) return "grep"
+  if (/(glob|find)/.test(name)) return "glob"
+  if (/(read|view|list)/.test(name)) return "read"
+  return undefined
 }
 
-function permissionResources(tool: AcpPermissionRequest["toolCall"]): string[] {
+/**
+ * Maps an ACP permission request onto the OpenCode permission action, using
+ * the same native tool name that the timeline shows (via openCodeToolCall).
+ */
+export function permissionAction(tool: AcpPermissionRequest["toolCall"]): string {
+  const mapped = openCodeToolCall({
+    title: tool?.title,
+    name: tool?.name,
+    kind: tool?.kind,
+    rawInput: tool?.rawInput,
+    mcp: tool?._meta?.mcp as { server?: string; tool?: string } | undefined,
+  }).name
+  const raw = acpToolName({ title: tool?.title, name: tool?.name })
+  for (const candidate of [mapped, raw, String(tool?.name || ""), String(tool?.kind || "")]) {
+    const action = permissionKind(candidate)
+    if (action) return action
+  }
+  return String(tool?.kind || tool?.name || mapped || "acp").trim().toLowerCase() || "acp"
+}
+
+const RESOURCE_KEYS = new Set([
+  "commandline",
+  "command_line",
+  "command",
+  "targetfile",
+  "target_file",
+  "filepath",
+  "file_path",
+  "absolutepath",
+  "absolute_path",
+  "path",
+  "cwd",
+  "working_dir",
+  "workingdir",
+  "workdir",
+  "directorypath",
+  "directory_path",
+  "searchdirectory",
+  "search_directory",
+  "searchpath",
+  "search_path",
+  "url",
+  "query",
+  "pattern",
+])
+
+export function permissionResources(tool: AcpPermissionRequest["toolCall"]): string[] {
   const resources: string[] = []
+  const seen = new Set<string>()
+  const add = (value: unknown) => {
+    if (typeof value !== "string") return
+    const text = value.trim()
+    if (!text || seen.has(text)) return
+    seen.add(text)
+    resources.push(text)
+  }
   const visit = (value: unknown, depth: number) => {
-    if (depth > 4 || value === null || value === undefined) return
+    if (depth > 5 || value === null || value === undefined) return
     if (Array.isArray(value)) {
       for (const item of value) visit(item, depth + 1)
       return
     }
     if (typeof value !== "object") return
     for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      if (["command", "path", "filePath", "file_path", "url", "query"].includes(key)) {
-        if (typeof item === "string") resources.push(item)
+      if (RESOURCE_KEYS.has(key.toLowerCase().replace(/-/g, "_"))) {
+        if (typeof item === "string") add(item)
         else visit(item, depth + 1)
       } else if (typeof item === "object") {
         visit(item, depth + 1)
       }
     }
   }
-  visit(tool?.rawInput || {}, 0)
-  for (const location of tool?.locations || []) {
-    if (location.path) resources.push(location.path)
-  }
+  visit(tool?.rawInput ?? {}, 0)
+  for (const location of tool?.locations || []) add(location?.path)
   return resources.length ? resources : [tool?.title || tool?.name || tool?.kind || "ACP tool"]
 }
 
@@ -577,6 +672,7 @@ export class AntigravityRuntime {
   private readonly config: RuntimeConfig
   private readonly contexts = new Map<string, CapturedContext>()
   private readonly sessions = new Map<string, SessionState>()
+  private readonly toolAllowlists = new Map<string, OpenCodeToolSpec[]>()
   private readonly queues = new Map<string, Promise<void>>()
   private readonly activeStreams = new Set<StreamControl>()
   private readonly contextSizes = new Map<string, number>()
@@ -750,9 +846,12 @@ export class AntigravityRuntime {
 
   async handlePermission(request: AcpPermissionRequest): Promise<AcpPermissionOutcome> {
     const options = request.options || []
-    const allow = options.find((option) => option.kind === "allow_once" || option.optionId === "allow_once")
+    const allowOnce = options.find((option) => option.kind === "allow_once" || option.optionId === "allow_once")
       || options.find((option) => option.kind === "allow" || option.optionId === "allow")
+    const allowAlways = options.find((option) => option.kind === "allow_always" || option.optionId === "allow_always")
+    const allow = allowOnce || allowAlways
     const deny = options.find((option) => option.kind === "reject_once" || option.optionId === "reject_once")
+      || options.find((option) => option.kind === "reject_always" || option.optionId === "reject_always")
       || options.find((option) => option.kind === "deny" || option.optionId === "deny")
 
     const tool = request.toolCall
@@ -776,10 +875,21 @@ export class AntigravityRuntime {
         metadata: { provider: "google-acp", toolCall: tool },
         source: { type: "tool", messageID: `msg_acp_${callId}`, id: callId },
       })
+      // OpenCode's assert has no "always" result, so a successful check grants
+      // one ACP action only; an always rule is used only when it is the sole allow option.
       return allow ? { outcome: "selected", optionId: allow.optionId } : { outcome: "cancelled" }
     } catch {
       return deny ? { outcome: "selected", optionId: deny.optionId } : { outcome: "cancelled" }
     }
+  }
+
+  /** Drop the primary ACP session so the next turn starts from the compacted prompt. */
+  private async invalidatePrimarySession(sessionId: string): Promise<void> {
+    const state = this.sessions.get(sessionId)
+    this.sessions.delete(sessionId)
+    this.signatureDirty.delete(sessionId)
+    await this.removePersisted(sessionId)
+    if (state) await this.client.closeSession(state.acpSessionId)
   }
 
   async forgetSession(sessionId: string): Promise<void> {
@@ -787,6 +897,7 @@ export class AntigravityRuntime {
     for (const state of states) this.sessions.delete(state.key)
     this.contexts.delete(sessionId)
     this.signatureDirty.delete(sessionId)
+    this.toolAllowlists.delete(sessionId)
     await this.removePersisted(sessionId)
     await Promise.allSettled(states.map((state) => this.client.closeSession(state.acpSessionId)))
   }
@@ -808,6 +919,7 @@ export class AntigravityRuntime {
     await Promise.allSettled([...this.sessions.values()].map((state) => this.client.closeSession(state.acpSessionId)))
     this.sessions.clear()
     this.contexts.clear()
+    this.toolAllowlists.clear()
     this.activeStreams.clear()
     this.signatureDirty.clear()
     await this.bridge.stop()
@@ -828,22 +940,22 @@ export class AntigravityRuntime {
     }
   }
 
-  private async toolSpecs(sessionId: string): Promise<OpenCodeToolSpec[]> {
-    const captured = this.contexts.get(sessionId)?.tools || []
-    const byId = new Map(captured.map((tool) => [tool.id, tool]))
-    try {
-      const result = await this.ctx.tool.list()
-      for (const tool of result) {
-        if (byId.has(tool.id)) continue
-        const input = tool.input && typeof tool.input === "object" && ("type" in tool.input || "$schema" in tool.input)
-          ? tool.input as Record<string, unknown>
-          : { type: "object", additionalProperties: true }
-        byId.set(tool.id, { id: tool.id, name: tool.id, description: tool.description, input })
-      }
-    } catch {
-      // Captured session-context tools are still usable when the global list is unavailable.
-    }
-    return [...byId.values()]
+  /** Current request's authoritative tool allowlist, seeded from captured context. */
+  private toolSpecs(sessionId: string): OpenCodeToolSpec[] {
+    return this.toolAllowlists.get(sessionId) ?? this.contexts.get(sessionId)?.tools ?? []
+  }
+
+  /** Converts AI SDK function tools into bridge tool specs; provider tools are not executable here. */
+  private requestTools(sessionId: string, tools: LanguageModelV3CallOptions["tools"]): OpenCodeToolSpec[] {
+    if (tools === undefined) return this.contexts.get(sessionId)?.tools ?? []
+    return tools
+      .filter((tool) => tool.type === "function")
+      .map((tool) => ({
+        id: tool.name,
+        name: tool.name,
+        description: tool.description ?? "",
+        input: tool.inputSchema,
+      }))
   }
 
   private mcpServers(sessionId: string): AcpMcpServer[] {
@@ -865,6 +977,7 @@ export class AntigravityRuntime {
     modelId: string
     agent?: string
     prompt: LanguageModelV3CallOptions["prompt"]
+    tools?: OpenCodeToolSpec[]
   }): Promise<{ state: SessionState; fresh: boolean; handoff: string }> {
     if (this.client.isClosed) {
       this.sessions.clear()
@@ -877,16 +990,22 @@ export class AntigravityRuntime {
     const context = this.contexts.get(input.sessionId)
     const agent = input.agent || context?.agent
     const system = context?.system || input.prompt.filter((message) => message.role === "system").map((message) => ({ type: "text" as const, text: message.content }))
-    const skills = this.config.bridgeSkills ? await this.skills() : []
-    const tools = this.config.bridgeTools ? await this.toolSpecs(input.sessionId) : (context?.tools || [])
-    const append = buildSystemAppend({
-      system,
-      skills,
-      tools,
-      bridgeSkills: this.config.bridgeSkills,
-      bridgeTools: this.config.bridgeTools,
-      extra: this.config.extraSystemPrompt,
-    })
+    const tools = primary ? (input.tools ?? this.requestTools(input.sessionId, undefined)) : []
+    if (primary) this.toolAllowlists.set(input.sessionId, tools)
+    const skills = primary && this.config.bridgeSkills ? await this.skills() : []
+    const append = primary
+      ? buildSystemAppend({
+        system,
+        skills,
+        tools,
+        bridgeSkills: this.config.bridgeSkills,
+        bridgeTools: this.config.bridgeTools,
+        extra: this.config.extraSystemPrompt,
+      })
+      // Ephemeral requests get no skills/tools catalog: they must not act as the agent.
+      : system.map((part) => part.text).filter(Boolean).join("\n\n").slice(0, 90_000)
+    const mcpServers = primary ? this.mcpServers(input.sessionId) : []
+    const disabledTools = primary ? undefined : [...ACP_BUILTIN_TOOLS]
     const signature = configurationSignature({
       agent,
       tools: tools.map((tool) => tool.id),
@@ -943,17 +1062,20 @@ export class AntigravityRuntime {
           directory,
           append,
           signature,
+          mcpServers,
+          disabledTools,
           persisted,
         })
         if (resumed) return { state: resumed, fresh: false, handoff: "" }
       }
     }
 
-    this.log("Creating ACP session", { mcpServers: this.mcpServers(input.sessionId).map((server) => server.name) })
+    this.log("Creating ACP session", { mcpServers: mcpServers.map((server) => server.name), disabledTools: disabledTools?.length })
     const created = await this.client.newSession({
       cwd: directory,
-      mcpServers: this.mcpServers(input.sessionId),
+      mcpServers,
       systemPromptAppend: append,
+      disabledTools,
     })
     const modelConfigId = created.configOptions?.find((option) => option.id === "model")?.id
     const thoughtConfigId = created.configOptions?.find((option) => option.id === "thought_level" || option.id === "thinking_level")?.id
@@ -992,6 +1114,8 @@ export class AntigravityRuntime {
     directory: string
     append: string
     signature: string
+    mcpServers: AcpMcpServer[]
+    disabledTools?: string[]
     persisted: PersistedSession
   }): Promise<SessionState | undefined> {
     const { persisted } = input
@@ -1014,8 +1138,9 @@ export class AntigravityRuntime {
       const resumed = await this.client.resumeSession({
         sessionId: persisted.acpSessionId,
         cwd: input.directory,
-        mcpServers: this.mcpServers(input.sessionId),
+        mcpServers: input.mcpServers,
         systemPromptAppend: input.append,
+        disabledTools: input.disabledTools,
       })
       const modelConfigId = resumed.configOptions?.find((option) => option.id === "model")?.id
       const thoughtConfigId = resumed.configOptions?.find((option) => option.id === "thought_level" || option.id === "thinking_level")?.id
@@ -1096,6 +1221,16 @@ export class AntigravityRuntime {
     const headers = options.headers || {}
     const sessionId = String(headers["x-opencode-session-id"] || `standalone-${Date.now()}`)
     const kind = String(headers["x-opencode-request-kind"] || "primary")
+    if (kind === "generate") {
+      const forced = options.toolChoice?.type === "tool" || options.toolChoice?.type === "required"
+      const structured = options.responseFormat?.type === "json"
+      if (forced || structured) {
+        const unsupported = [forced ? "forced tools" : "", structured ? "structured output" : ""].filter(Boolean).join(" and ")
+        throw new Error(
+          `google-acp does not support forced tools or structured output yet (${unsupported}; request kind: generate). Use toolChoice "auto" and a text response format.`,
+        )
+      }
+    }
     const agent = String(headers["x-opencode-agent"] || "").trim() || this.contexts.get(sessionId)?.agent
     const variant = String(headers["x-opencode-model-variant"] || "").trim() || undefined
     const target = resolveAcpModelTarget(this.modelCatalog, modelId, variant)
@@ -1106,6 +1241,8 @@ export class AntigravityRuntime {
     const forwardAbort = () => turnAbort.abort(options.abortSignal?.reason || new Error("Aborted"))
     if (options.abortSignal?.aborted) forwardAbort()
     else options.abortSignal?.addEventListener("abort", forwardAbort, { once: true })
+    // Ephemeral requests must not queue behind (or block) the primary turn.
+    const lockKey = kind === "primary" ? sessionId : `${sessionId}:${kind}:${randomUUID()}`
     const self = this
 
     return {
@@ -1131,7 +1268,7 @@ export class AntigravityRuntime {
             }
           }
           emit({ type: "stream-start", warnings: [] })
-          void self.withSessionLock(sessionId, () => self.runStream(emit, close, target.acpModelId, options, sessionId, kind, agent, turnAbort.signal, control)).catch((error) => {
+          void self.withSessionLock(lockKey, () => self.runStream(emit, close, target.acpModelId, options, sessionId, kind, agent, turnAbort.signal, control)).catch((error) => {
             if (control.closed || control.cancelled) return
             emit({ type: "error", error: error instanceof Error ? error : new Error(String(error)) })
             emit({ type: "finish", finishReason: { unified: "error", raw: String(error) }, usage: convertUsage() })
@@ -1216,7 +1353,8 @@ export class AntigravityRuntime {
 
     try {
       if (signal.aborted) throw signal.reason || new Error("Aborted")
-      const prepared = await this.ensureSession({ sessionId, kind, modelId, agent, prompt: options.prompt })
+      const requestTools = kind === "primary" ? this.requestTools(sessionId, options.tools) : []
+      const prepared = await this.ensureSession({ sessionId, kind, modelId, agent, prompt: options.prompt, tools: requestTools })
       state = prepared.state
       unsubscribe = this.client.subscribe(state.acpSessionId, (update) => this.handleUpdate(update, send, tools, {
         closeText,
@@ -1270,7 +1408,13 @@ export class AntigravityRuntime {
         return
       }
       if (decision.error) emit({ type: "error", error: new Error(decision.error) })
-      else await this.recordTurn(state, options.prompt, responseParts)
+      else {
+        await this.recordTurn(state, options.prompt, responseParts)
+        const cancelled = ["cancelled", "canceled"].includes((result.stopReason || "").toLowerCase())
+        if (kind === "compaction" && !cancelled && !signal.aborted && !control.cancelled) {
+          await this.invalidatePrimarySession(sessionId)
+        }
+      }
       emit({ type: "finish", finishReason: decision.reason, usage })
     } catch (error) {
       this.log("ACP turn failed", error)
@@ -1406,7 +1550,9 @@ export class AntigravityRuntime {
   }
 
   private async executeTool(sessionId: string, name: string, input: unknown, signal: AbortSignal) {
-    const allowed = await this.toolSpecs(sessionId)
+    // Only a tool the current request advertised may execute, even if the
+    // global registry has more implementations.
+    const allowed = this.toolSpecs(sessionId)
     if (!allowed.some((item) => item.id === name)) throw new Error(`OpenCode tool is not available to this agent: ${name}`)
     const all = await this.ctx.tool.list()
     const tool = all.find((item) => item.id === name)
@@ -1415,7 +1561,7 @@ export class AntigravityRuntime {
     if (!context) throw new Error(`No OpenCode context for session ${sessionId}`)
     const callId = `call_acp_${randomUUID()}`
     if (!this.config.autoApprove) {
-      const resources = permissionResources({ rawInput: input })
+      const resources = permissionResources({ name, rawInput: input })
       await this.ctx.permission.assert({
         sessionID: sessionId as any,
         agent: (context.agent || "build") as any,

@@ -1,5 +1,7 @@
 import { describe, expect, it } from "bun:test"
-import { AntigravityRuntime, convertUsage, finishReason, openCodeToolCall, sanitizeAcpToolHistory } from "../src/runtime"
+import { AntigravityRuntime, convertUsage, finishReason, openCodeToolCall, permissionAction, permissionResources, sanitizeAcpToolHistory } from "../src/runtime"
+import { OpenCodeMcpBridge } from "../src/mcp"
+import { booleanOption } from "../src/index"
 
 function runtimeWith(client: unknown, ctx: Record<string, unknown> = {}): AntigravityRuntime {
   return new AntigravityRuntime({ location: { directory: "/tmp" }, ...ctx } as any, client as any, {
@@ -783,5 +785,324 @@ describe("ACP configuration signature", () => {
     const changed = await (runtime as any).ensureSession({ sessionId: "session", kind: "primary", modelId: "model", agent: "build", prompt: [] })
     expect(changed.fresh).toBe(true)
     expect(created).toBe(2)
+  })
+})
+
+function functionTool(name: string) {
+  return { type: "function", name, description: `${name} tool`, inputSchema: { type: "object", properties: {} } }
+}
+
+const capturedTool = { id: "captured", name: "captured", description: "captured tool", input: { type: "object" } }
+
+async function streamTurn(runtime: AntigravityRuntime, kind: string, options: any): Promise<any[]> {
+  const parts: any[] = []
+  await (runtime as any).runStream(
+    (part: unknown) => parts.push(part),
+    () => {},
+    "model",
+    options,
+    "session",
+    kind,
+    "build",
+    new AbortController().signal,
+    { cancelled: false, closed: false },
+  )
+  return parts
+}
+
+describe("ACP tool allowlist", () => {
+  it("advertises only the current request tools, never the global registry", async () => {
+    const runtime = runtimeWith(fakeClient())
+    ;(runtime as any).contexts.set("session", { system: [], tools: [capturedTool], agent: "build" })
+    await streamTurn(runtime, "primary", { prompt: [user("hi")], tools: [functionTool("read")] })
+    expect((runtime as any).toolSpecs("session").map((tool: any) => tool.id)).toEqual(["read"])
+  })
+
+  it("falls back to captured context tools when the request has no tool list", async () => {
+    const runtime = runtimeWith(fakeClient())
+    ;(runtime as any).contexts.set("session", { system: [], tools: [capturedTool], agent: "build" })
+    await streamTurn(runtime, "primary", { prompt: [user("hi")] })
+    expect((runtime as any).toolSpecs("session").map((tool: any) => tool.id)).toEqual(["captured"])
+  })
+
+  it("treats an empty request tool list as the authoritative empty allowlist", async () => {
+    const runtime = runtimeWith(fakeClient())
+    ;(runtime as any).contexts.set("session", { system: [], tools: [capturedTool], agent: "build" })
+    await streamTurn(runtime, "primary", { prompt: [user("hi")], tools: [] })
+    expect((runtime as any).toolSpecs("session")).toEqual([])
+  })
+
+  it("rejects executing a registry tool outside the request allowlist", async () => {
+    const executed: string[] = []
+    const runtime = runtimeWith({}, {
+      tool: {
+        list: async () => [{
+          id: "extra", name: "extra", description: "", input: {},
+          execute: async () => { executed.push("extra"); return { output: "ok" } },
+        }],
+      },
+      permission: { assert: async () => {} },
+    })
+    ;(runtime as any).contexts.set("session", { system: [], tools: [], agent: "build" })
+    ;(runtime as any).toolAllowlists.set("session", [{ id: "read", name: "read", description: "", input: {} }])
+    await expect((runtime as any).executeTool("session", "extra", {}, new AbortController().signal))
+      .rejects.toThrow("not available")
+    expect(executed).toEqual([])
+  })
+
+  it("executes an allowed tool after the OpenCode permission check", async () => {
+    const asserts: any[] = []
+    const runtime = runtimeWith({}, {
+      tool: {
+        list: async () => [{
+          id: "read", name: "read", description: "", input: {},
+          execute: async () => ({ output: "contents" }),
+        }],
+      },
+      permission: { assert: async (input: any) => { asserts.push(input) } },
+    })
+    ;(runtime as any).contexts.set("session", { system: [], tools: [], agent: "build" })
+    ;(runtime as any).toolAllowlists.set("session", [{ id: "read", name: "read", description: "", input: {} }])
+    const result = await (runtime as any).executeTool("session", "read", { path: "/tmp/a.ts" }, new AbortController().signal)
+    expect(result).toEqual({ output: "contents" })
+    expect(asserts).toHaveLength(1)
+    expect(asserts[0].action).toBe("read")
+    expect(asserts[0].resources).toEqual(["/tmp/a.ts"])
+  })
+})
+
+describe("ephemeral ACP requests", () => {
+  it("creates the session with no MCP servers, no catalog and all built-ins disabled", async () => {
+    const created: any[] = []
+    const client = {
+      isClosed: false,
+      newSession: async (params: any) => {
+        created.push(params)
+        return { sessionId: "acp-e", configOptions: [{ id: "model" }] }
+      },
+      closeSession: async () => {},
+      setModel: async () => {},
+      setConfigOption: async () => {},
+    }
+    const runtime = new AntigravityRuntime({ location: { directory: "/tmp" } } as any, client as any, {
+      bridgeSkills: true,
+      bridgeTools: true,
+      autoApprove: false,
+      configuredMcpServers: [{ type: "http", name: "configured", url: "http://127.0.0.1:9" }],
+    })
+    ;(runtime as any).contexts.set("session", { system: [{ type: "text", text: "system text" }], tools: [capturedTool], agent: "build" })
+    await (runtime as any).ensureSession({
+      sessionId: "session", kind: "title", modelId: "model", agent: "build",
+      prompt: [user("title this")], tools: [functionTool("read")],
+    })
+
+    expect(created[0].mcpServers).toEqual([])
+    expect(created[0].disabledTools).toHaveLength(16)
+    for (const name of [
+      "list_directory", "search_directory", "find_file", "view_file", "create_file", "edit_file",
+      "run_command", "ask_question", "invoke_subagent", "start_subagent", "run_workflow", "generate_image",
+      "search_web", "read_url_content", "schedule", "finish",
+    ]) {
+      expect(created[0].disabledTools).toContain(name)
+    }
+    expect(created[0].systemPromptAppend).toBe("system text")
+    expect(created[0].systemPromptAppend).not.toContain("OpenCode")
+  })
+
+  it("does not use the primary session's lock key", async () => {
+    const keys: string[] = []
+    const runtime = runtimeWith(fakeClient())
+    ;(runtime as any).withSessionLock = (key: string, operation: () => Promise<void>) => {
+      keys.push(key)
+      return operation()
+    }
+    const { stream } = await runtime.stream("model", {
+      headers: { "x-opencode-session-id": "session", "x-opencode-request-kind": "title" },
+      prompt: [user("title me")],
+    } as any)
+    const reader = stream.getReader()
+    while (!(await reader.read()).done) {}
+    expect(keys).toHaveLength(1)
+    expect(keys[0]).not.toBe("session")
+    expect(keys[0]).toContain("title")
+  })
+})
+
+describe("ACP compaction handoff", () => {
+  function primaryState() {
+    return {
+      key: "session", openCodeSessionId: "session", acpSessionId: "acp-primary",
+      canSetModel: true, ephemeral: false, turns: 1,
+    }
+  }
+
+  it("invalidates the primary ACP session after a successful compaction", async () => {
+    const closed: string[] = []
+    const runtime = runtimeWith(fakeClient({ closeSession: async (sessionId: string) => { closed.push(sessionId) } }))
+    ;(runtime as any).contexts.set("session", { system: [], tools: [], agent: "build" })
+    ;(runtime as any).sessions.set("session", primaryState())
+    await streamTurn(runtime, "compaction", { prompt: [user("summarize")] })
+    expect(closed).toContain("acp-primary")
+    expect((runtime as any).sessions.has("session")).toBe(false)
+  })
+
+  it("keeps the primary session when compaction fails", async () => {
+    const runtime = runtimeWith(fakeClient({ prompt: async () => { throw new Error("boom") } }))
+    ;(runtime as any).contexts.set("session", { system: [], tools: [], agent: "build" })
+    ;(runtime as any).sessions.set("session", primaryState())
+    await streamTurn(runtime, "compaction", { prompt: [user("summarize")] })
+    expect((runtime as any).sessions.has("session")).toBe(true)
+  })
+
+  it("keeps the primary session when compaction is cancelled", async () => {
+    const runtime = runtimeWith(fakeClient({ prompt: async () => ({ stopReason: "cancelled" }) }))
+    ;(runtime as any).contexts.set("session", { system: [], tools: [], agent: "build" })
+    ;(runtime as any).sessions.set("session", primaryState())
+    await streamTurn(runtime, "compaction", { prompt: [user("summarize")] })
+    expect((runtime as any).sessions.has("session")).toBe(true)
+  })
+})
+
+describe("ACP permission mapping", () => {
+  it("maps built-in tools onto native permission actions", () => {
+    expect(permissionAction({ name: "edit_file", kind: "edit", rawInput: { file_path: "/a", old_text: "a", new_text: "b" } })).toBe("edit")
+    expect(permissionAction({ name: "create_file", kind: "edit", rawInput: { file_path: "/a", content: "x" } })).toBe("edit")
+    expect(permissionAction({ name: "search_directory", kind: "search", rawInput: { SearchDirectory: "/s", Query: "q" } })).toBe("grep")
+    expect(permissionAction({ name: "find_file", kind: "search", rawInput: { SearchDirectory: "/s", Query: "*.ts" } })).toBe("glob")
+    expect(permissionAction({ name: "read_url_content", kind: "fetch", rawInput: { Url: "https://example.com" } })).toBe("webfetch")
+    expect(permissionAction({ name: "search_web", kind: "other", rawInput: { Query: "news" } })).toBe("websearch")
+    expect(permissionAction({ name: "run_command", kind: "execute", rawInput: { CommandLine: "ls" } })).toBe("shell")
+    expect(permissionAction({ name: "view_file", kind: "read", rawInput: { file_path: "/a" } })).toBe("read")
+    expect(permissionAction({ name: "list_directory", kind: "read", rawInput: { DirectoryPath: "/a" } })).toBe("read")
+    expect(permissionAction({ name: "delete_path", kind: "delete", rawInput: {} })).toBe("edit")
+  })
+
+  it("extracts every ACP resource key case-insensitively, plus locations", () => {
+    const resources = permissionResources({
+      title: "Run",
+      rawInput: {
+        CommandLine: "ls -la",
+        Cwd: "/work",
+        TargetFile: "/a.ts",
+        FilePath: "/b.ts",
+        file_path: "/c.ts",
+        path: "/d.ts",
+        DirectoryPath: "/dir",
+        SearchDirectory: "/search",
+        SearchPath: "/glob",
+        Url: "https://example.com",
+        QUERY: "needle",
+        pattern: "*.ts",
+        nested: { command: "nested cmd" },
+      } as any,
+      locations: [{ path: "/loc" }, {}],
+    })
+    expect(resources).toEqual([
+      "ls -la", "/work", "/a.ts", "/b.ts", "/c.ts", "/d.ts", "/dir", "/search", "/glob",
+      "https://example.com", "needle", "*.ts", "nested cmd", "/loc",
+    ])
+  })
+
+  it("falls back to the tool title when nothing is extractable", () => {
+    expect(permissionResources({ title: "Mystery tool", rawInput: {} })).toEqual(["Mystery tool"])
+  })
+
+  it("uses allow_always only when allow_once is absent", async () => {
+    const asserts: any[] = []
+    const runtime = runtimeWith({}, { permission: { assert: async (input: any) => { asserts.push(input) } } })
+    ;(runtime as any).contexts.set("session", { system: [], tools: [], agent: "build" })
+    ;(runtime as any).sessions.set("session", {
+      key: "session", openCodeSessionId: "session", acpSessionId: "acp",
+      canSetModel: true, ephemeral: false, turns: 1,
+    })
+    const outcome = await runtime.handlePermission({
+      sessionId: "acp",
+      toolCall: { name: "run_command", kind: "execute", rawInput: { CommandLine: "ls -la" } },
+      options: [
+        { optionId: "allow_always", kind: "allow_always" },
+        { optionId: "deny", kind: "reject_once" },
+      ],
+    })
+    expect(outcome).toEqual({ outcome: "selected", optionId: "allow_always" })
+    expect(asserts).toHaveLength(1)
+    expect(asserts[0].action).toBe("shell")
+    expect(asserts[0].resources).toEqual(["ls -la"])
+    expect(asserts[0].save).toBeUndefined()
+  })
+
+  it("prefers a one-time approval after the check succeeds", async () => {
+    const runtime = runtimeWith({}, { permission: { assert: async () => {} } })
+    ;(runtime as any).contexts.set("session", { system: [], tools: [], agent: "build" })
+    ;(runtime as any).sessions.set("session", {
+      key: "session", openCodeSessionId: "session", acpSessionId: "acp",
+      canSetModel: true, ephemeral: false, turns: 1,
+    })
+    const outcome = await runtime.handlePermission({
+      sessionId: "acp",
+      toolCall: { name: "view_file", kind: "read", rawInput: { file_path: "/a.ts" } },
+      options: [
+        { optionId: "allow_always", kind: "allow_always" },
+        { optionId: "allow", kind: "allow_once" },
+        { optionId: "deny", kind: "reject_once" },
+      ],
+    })
+    expect(outcome).toEqual({ outcome: "selected", optionId: "allow" })
+  })
+
+  it("auto-approves the OpenCode MCP bridge without an OpenCode assertion", async () => {
+    let asserted = 0
+    const runtime = runtimeWith({}, { permission: { assert: async () => { asserted++ } } })
+    const outcome = await runtime.handlePermission({
+      sessionId: "acp",
+      toolCall: { name: "oc_read", _meta: { mcp: { server: "opencode-acp", tool: "oc_read" } } },
+      options: [{ optionId: "allow", kind: "allow_once" }],
+    })
+    expect(outcome).toEqual({ outcome: "selected", optionId: "allow" })
+    expect(asserted).toBe(0)
+  })
+})
+
+describe("structured generate requests", () => {
+  const generateOptions = (extra: Record<string, unknown>) => ({
+    headers: { "x-opencode-session-id": "session", "x-opencode-request-kind": "generate" },
+    prompt: [user("generate something")],
+    ...extra,
+  })
+
+  it("rejects forced tools instead of returning empty output", async () => {
+    const runtime = runtimeWith(fakeClient())
+    await expect(runtime.stream("model", generateOptions({ toolChoice: { type: "tool", toolName: "finish" } }) as any))
+      .rejects.toThrow(/does not support forced tools or structured output/)
+  })
+
+  it("rejects JSON response formats instead of returning empty output", async () => {
+    const runtime = runtimeWith(fakeClient())
+    await expect(runtime.stream("model", generateOptions({ responseFormat: { type: "json", schema: { type: "object" } } }) as any))
+      .rejects.toThrow(/does not support forced tools or structured output/)
+  })
+})
+
+describe("OpenCode MCP bridge tool list", () => {
+  it("skips an OpenCode tool whose id collides with a built-in skill tool", async () => {
+    const bridge = new OpenCodeMcpBridge({
+      getSkills: async () => [],
+      getTools: async () => [{ id: "skill", name: "skill", description: "collides" }],
+      executeTool: async () => ({}),
+      skills: true,
+      tools: true,
+    })
+    const tools = await (bridge as any).tools("session")
+    expect(tools.filter((tool: any) => tool.name === "skill")).toHaveLength(1)
+    expect(tools.some((tool: any) => tool.name === "oc_skill")).toBe(false)
+  })
+})
+
+describe("plugin option parsing", () => {
+  it("treats empty and whitespace autoApprove values as disabled", () => {
+    expect(booleanOption(undefined, false)).toBe(false)
+    expect(booleanOption("", false)).toBe(false)
+    expect(booleanOption("   ", false)).toBe(false)
+    expect(booleanOption("true", false)).toBe(true)
+    expect(booleanOption("off", false)).toBe(false)
   })
 })

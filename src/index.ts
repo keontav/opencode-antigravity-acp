@@ -14,7 +14,7 @@ function authMethod(value: unknown): AcpAuthMethod {
   throw new Error(`Unknown ANTIGRAVITY_ACP_AUTH_METHOD: ${method}`)
 }
 
-function booleanOption(value: unknown, fallback: boolean): boolean {
+export function booleanOption(value: unknown, fallback: boolean): boolean {
   if (value === undefined || value === null) return fallback
   if (typeof value === "boolean") return value
   const text = String(value).trim()
