@@ -1,0 +1,51 @@
+src/index.ts
+  s_78d63ea373625c::t_9455b6a35debfa 17
+src/runtime.ts
+  s_78d63ea373625c::t_a89192b871b417 127
+  s_78d63ea373625c::t_d23ad93fb8db35 470-514,517-543,545-552,554,561-562,569-570
+  s_78d63ea373625c::t_812a9d8ac4f839 112-126,128-135
+  s_78d63ea373625c::t_ea0958d6d1c30b 886-894,900
+  s_78d63ea373625c::t_fa1879072c0b3d 922
+  s_78d63ea373625c::t_02e8a27096aa7c 943-958
+  s_78d63ea373625c::t_cfdf3a185b8edd 1228,1230
+  s_78d63ea373625c::t_3bb7727fb9db26 1356-1357
+  s_78d63ea373625c::t_ef92281ea90fdb 1224-1227,1229,1231-1233,1244-1245
+  s_78d63ea373625c::t_847d26d470d4fc 1411-1417
+  s_78d63ea373625c::t_bd87719acb52ba 849,851-852,854,878-879
+  s_78d63ea373625c::t_ead1b316b6e601 980,993-1008
+  s_78d63ea373625c::t_ac15ca4d9ed5fa 1141,1143
+  s_78d63ea373625c::t_c9d0ccad746f20 1271
+  s_78d63ea373625c::t_a0d8318bcf4a11 1065-1066,1073,1076,1078
+  s_78d63ea373625c::t_b53b5fe87d2b4e 675
+  s_78d63ea373625c::t_864690a9367573 1553-1555,1564
+  s_78d63ea373625c::t_19689deae93cd7 1117-1118
+src/acp.ts
+  s_78d63ea373625c::t_5b8abc8b6d9ccb 189-196
+  s_78d63ea373625c::t_7393e30a6a9109 392,398-399,408,417-418
+test/runtime.test.ts
+  s_78d63ea373625c::t_6984e920296821 900-903
+  s_78d63ea373625c::t_b7ede7b22b5383 2-4
+  s_78d63ea373625c::t_70942e6e5fb49a 897-899
+  s_78d63ea373625c::t_357b1807f4893b 904-906
+  s_78d63ea373625c::t_c9086634910d59 790-896,907-1108
+src/mcp.ts
+  s_78d63ea373625c::t_1ed1c204fb5d98 244
+test/acp.test.ts
+  s_78d63ea373625c::t_3b3c9b310e4bac 91-114
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "25e084f375e0731aeeca383f2f5195215a71ebf4",
+  "prompts": {},
+  "sessions": {
+    "s_78d63ea373625c": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dad43b3dcffesoCjZnC8YxI0p2",
+        "model": "deepseek-v4.1-flash"
+      },
+      "human_author": "Keon <keont+git@proton.me>"
+    }
+  }
+}
