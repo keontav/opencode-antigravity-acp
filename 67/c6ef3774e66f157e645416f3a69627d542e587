@@ -1,0 +1,29 @@
+test/prompt.test.ts
+  s_03ac9de4ff6b62::t_088f8e28345d2f 2-3,34-126
+src/index.ts
+  s_03ac9de4ff6b62::t_04e6b659deb6c8 200-201
+  s_03ac9de4ff6b62::t_262f82db7c91de 5,129
+src/prompt.ts
+  s_03ac9de4ff6b62::t_55e155edf6d5f5 47-69,72-95,97-137
+  s_03ac9de4ff6b62::t_49fa5ab213548c 2-5,8-13,16,19
+  s_03ac9de4ff6b62::t_bb76858e532660 255-271,275
+  s_03ac9de4ff6b62::t_4365c49b1f75d9 96
+  s_03ac9de4ff6b62::t_4adbabe3e75820 161-164
+  s_03ac9de4ff6b62::t_80239d21680e4b 20
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "67c6ef3774e66f157e645416f3a69627d542e587",
+  "prompts": {},
+  "sessions": {
+    "s_03ac9de4ff6b62": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dad63569dffeYyeiRyqD46m4t7",
+        "model": "deepseek-v4.1-flash"
+      },
+      "human_author": "Keon <keont+git@proton.me>"
+    }
+  }
+}
